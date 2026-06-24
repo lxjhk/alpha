@@ -53,9 +53,18 @@ def test_flat_equity_zero_sharpe_and_zero_drawdown():
 # ---------------------------------------------------------------------------
 
 def test_positive_drift_gives_positive_sharpe():
-    eq = _equity([0.001] * 100)
+    # NOISY rising series with genuine variance (NOT a constant series).
+    # A constant return series has zero variance → undefined Sharpe → 0.0;
+    # real drift + real vol gives a finite positive Sharpe via the normal formula.
+    returns = np.random.default_rng(42).normal(0.001, 0.0003, 200)
+    eq = _equity(list(returns))
     m = compute_metrics(eq)
     assert m["sharpe"] > 0
+    assert np.isfinite(m["sharpe"])
+    # Real annualized 1-min Sharpe (factor sqrt(252*390)≈314) is in the
+    # hundreds/low-thousands here — the point is it must be far below the old
+    # 1e6 sentinel, i.e. a genuine formula value, not a magic number.
+    assert m["sharpe"] < 1e5
     assert m["cagr"] > 0
     assert m["max_drawdown"] <= 0  # drawdown reported as <= 0
 

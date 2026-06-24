@@ -42,27 +42,19 @@ def compute_metrics(equity_curve: pd.Series, trades=None) -> dict:
         years = max(n / BARS_PER_YEAR, 1e-9)
         cagr = total_return ** (1.0 / years) - 1.0
 
-        # Sharpe (zero risk-free)
+        # Sharpe (zero risk-free). Zero volatility → ratio undefined → 0.0
+        # (no magic sentinel: a degenerate zero-variance slice must NOT
+        # out-rank real alphas in Sharpe-ranked experiment selection).
         mean_ret = float(rets.mean())
         std = float(rets.std(ddof=1))
-        if std > 0:
-            sharpe = float(mean_ret / std * np.sqrt(BARS_PER_YEAR))
-        elif mean_ret == 0.0:
-            # Flat equity: zero mean, zero vol → Sharpe undefined, report 0
-            sharpe = 0.0
-        else:
-            # Non-zero mean, zero vol: theoretically infinite; cap at large finite value
-            sharpe = float(np.sign(mean_ret) * 1e6)
+        sharpe = float(mean_ret / std * np.sqrt(BARS_PER_YEAR)) if std > 0 else 0.0
 
-        # Sortino
+        # Sortino. Downside dev needs >1 negative bar: std(ddof=1) of a single
+        # point is NaN, so one (or zero) negative bar → dstd 0.0 → sortino 0.0
+        # by design (undefined ratio → 0.0).
         downside = rets[rets < 0]
         dstd = float(downside.std(ddof=1)) if len(downside) > 1 else 0.0
-        if dstd > 0:
-            sortino = float(mean_ret / dstd * np.sqrt(BARS_PER_YEAR))
-        elif mean_ret == 0.0:
-            sortino = 0.0
-        else:
-            sortino = float(np.sign(mean_ret) * 1e6)
+        sortino = float(mean_ret / dstd * np.sqrt(BARS_PER_YEAR)) if dstd > 0 else 0.0
 
         # Max drawdown (≤ 0)
         running_max = eq.cummax()
