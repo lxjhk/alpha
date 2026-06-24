@@ -41,7 +41,7 @@ class ResultStore:
         # Collect only top-level experiment dirs (exclude promoted/)
         meta_paths = [
             p for p in self.results_dir.glob("*/meta.json")
-            if p.parent.name != "promoted"
+            if "promoted" not in p.parts
         ]
         if not meta_paths:
             return pd.DataFrame()
@@ -65,7 +65,7 @@ class ResultStore:
                     LEFT JOIN (
                         SELECT
                             regexp_extract(filename, '.*/([^/]+)/metrics\\.json$', 1) AS id,
-                            *
+                            * EXCLUDE (filename)
                         FROM read_json_auto($2, filename=true, union_by_name=true)
                     ) x
                     ON m.id = x.id
@@ -77,11 +77,8 @@ class ResultStore:
                     "SELECT * FROM read_json_auto($1, union_by_name=true)",
                     [meta_files],
                 ).df()
-            # Drop any accidental duplicate columns (e.g. filename)
+            # Drop any accidental duplicate columns
             df = df.loc[:, ~df.columns.duplicated()]
-            # Drop internal DuckDB filename column if present
-            if "filename" in df.columns:
-                df = df.drop(columns=["filename"])
             return df
         finally:
             con.close()
@@ -116,7 +113,7 @@ class ResultStore:
         out = []
         for meta_path in sorted(self.results_dir.glob("*/meta.json")):
             # skip promoted subdir
-            if meta_path.parent.parent.name == "promoted":
+            if "promoted" in meta_path.parts:
                 continue
             meta = json.loads(meta_path.read_text())
             if meta.get("status") == "running":
@@ -162,12 +159,22 @@ class ResultStore:
     ) -> str:
         """Create results/<id>/ with meta.json (status=pending) and config.json.
 
-        Returns the experiment id (generated uuid hex if not supplied).
+        Returns the experiment id (full 32-char uuid hex if not supplied).
         The runner will later update meta.json to running/completed/failed and
         write metrics.json + parquet artifacts into the same directory.
+
+        Refuses to clobber an existing experiment: if `experiment_id` is
+        caller-supplied and results/<id>/meta.json already exists, raises
+        FileExistsError (protects in-progress state). Auto-generated ids are
+        collision-free and always proceed.
         """
-        eid = experiment_id or uuid.uuid4().hex[:12]
+        eid = experiment_id or uuid.uuid4().hex
         d = self.results_dir / eid
+        if experiment_id is not None and (d / "meta.json").exists():
+            raise FileExistsError(
+                f"experiment {eid!r} already exists at {d}; refusing to "
+                "overwrite (would clobber in-progress state)"
+            )
         d.mkdir(parents=True, exist_ok=True)
         meta = {
             "id": eid,

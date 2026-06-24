@@ -81,6 +81,20 @@ def test_init_experiment_writes_pending_meta(tmp_results_dir: Path):
     assert cfg_on_disk["experiment"]["name"] == "t"
 
 
+def test_init_experiment_generates_full_uuid(tmp_results_dir: Path):
+    store = ResultStore(tmp_results_dir)
+    eid = store.init_experiment(_cfg())
+    assert len(eid) == 32  # full uuid4 hex, not a 12-char truncation
+
+
+def test_init_experiment_refuses_to_clobber_existing_explicit_id(tmp_results_dir: Path):
+    store = ResultStore(tmp_results_dir)
+    eid = store.init_experiment(_cfg(), experiment_id="exp_fixed")
+    assert eid == "exp_fixed"
+    with pytest.raises(FileExistsError):
+        store.init_experiment(_cfg(), experiment_id="exp_fixed")
+
+
 def test_get_all_joins_meta_and_metrics(tmp_results_dir: Path):
     _write_completed(tmp_results_dir, "exp_a", ic_oos=0.03)
     _write_completed(tmp_results_dir, "exp_b", ic_oos=0.07)
