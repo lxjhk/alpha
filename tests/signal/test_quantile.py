@@ -13,6 +13,11 @@ def test_quantile_spread_positive_when_signal_predicts():
     res = compute_quantile_returns(sig, fwd, n_quantiles=5)
     assert isinstance(res, QuantileResult)
     assert len(res.mean_returns) == 5
+    # Quantiles are 1-based (Q1..Qn), contract §3.5.
+    assert list(res.mean_returns.index) == [1, 2, 3, 4, 5]
+    # A strongly predictive signal => monotonically rising bucket returns.
+    # This also catches any label scrambling (e.g. 0-based mislabeling).
+    assert res.mean_returns.is_monotonic_increasing
     assert res.spread.mean() > 0  # top minus bottom positive
 
 

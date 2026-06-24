@@ -15,8 +15,10 @@ def compute_ic_decay(
     start: date,
     end: date,
     mode: str = "auto",
-    horizons: list[int] = [1, 5, 10, 20, 60],
+    horizons: list[int] | None = None,
 ) -> pd.Series:
+    if horizons is None:
+        horizons = [1, 5, 10, 20, 60]
     out = {}
     for h in horizons:
         fwd = fwd_store.get_panel(symbols, start, end, horizon=h)
