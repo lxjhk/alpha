@@ -2,14 +2,14 @@
 never in-sample. fit(train_bars) then predict(bars)."""
 from __future__ import annotations
 
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 
 import pandas as pd
 
 from alpha.strategy.base import BaseStrategy
 
 
-class MLStrategy(BaseStrategy):
+class MLStrategy(BaseStrategy, ABC):
     @abstractmethod
     def fit(self, train_bars: dict[str, pd.DataFrame]) -> None:
         raise NotImplementedError
