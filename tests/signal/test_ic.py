@@ -60,3 +60,37 @@ def test_compute_ic_stats_shape():
     assert stats.n_obs == 5
     np.testing.assert_allclose(stats.mean_ic, ic.mean())
     assert 0.0 <= stats.pct_positive <= 1.0
+
+
+def test_compute_ic_stats_ir_and_t_stat_numeric():
+    ic = pd.Series([0.1, 0.2, -0.05, 0.15, 0.05])
+    n = len(ic)
+    mean = ic.mean()
+    std = ic.std(ddof=1)
+    expected_ir = mean / std * np.sqrt(BARS_PER_YEAR)
+    expected_t = mean / std * np.sqrt(n)
+    stats = compute_ic_stats(ic)
+    np.testing.assert_allclose(stats.std_ic, std, rtol=1e-12)
+    np.testing.assert_allclose(stats.ir, expected_ir, rtol=1e-12)
+    np.testing.assert_allclose(stats.t_stat, expected_t, rtol=1e-12)
+
+
+def test_compute_ic_stats_all_nan_empty():
+    stats = compute_ic_stats(pd.Series([np.nan, np.nan]))
+    assert isinstance(stats, ICStats)
+    assert stats.n_obs == 0
+    assert np.isnan(stats.mean_ic)
+    assert np.isnan(stats.ir)
+    assert np.isnan(stats.t_stat)
+
+
+def test_compute_ic_explicit_cross_sectional_mode():
+    fwd = _panel(10, 25, seed=5)
+    series, mode = compute_ic(fwd, fwd, mode="cross_sectional", min_xs=20)
+    assert mode == "cross_sectional"
+
+
+def test_compute_ic_explicit_time_series_mode():
+    fwd = _panel(50, 25, seed=6)  # large universe, but mode forced
+    series, mode = compute_ic(fwd, fwd, mode="time_series", min_xs=20)
+    assert mode == "time_series"

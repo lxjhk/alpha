@@ -80,7 +80,7 @@ def compute_ic_stats(ic_series: pd.Series) -> ICStats:
     n = int(len(ic))
     mean_ic = float(ic.mean()) if n else float("nan")
     std_ic = float(ic.std(ddof=1)) if n > 1 else float("nan")
-    has_std = std_ic == std_ic and std_ic > 0  # not NaN and positive
+    has_std = (not np.isnan(std_ic)) and std_ic > 0  # not NaN and positive
     ir = (mean_ic / std_ic * np.sqrt(BARS_PER_YEAR)) if has_std else float("nan")
     t_stat = (mean_ic / std_ic * np.sqrt(n)) if (has_std and n) else float("nan")
     pct_positive = float((ic > 0).mean()) if n else float("nan")
