@@ -74,3 +74,55 @@ def test_evaluate_expr_rejects_subscript(small_universe):
     sid = pd.Series("d", index=small_universe["X"].index)
     with pytest.raises(ValueError):
         evaluate_expr("close[0]", panels, sid)
+
+
+def test_evaluate_expr_rejects_neutralize(small_universe):
+    """neutralize needs a `groups` Series an expr can't supply: it must be
+    rejected as an unknown name (ValueError), not raise TypeError at call time."""
+    panels = _panels(small_universe)
+    sid = pd.Series("d", index=small_universe["X"].index)
+    with pytest.raises(ValueError):
+        evaluate_expr("neutralize(close)", panels, sid)
+
+
+def test_evaluate_expr_rejects_bool_literal(small_universe):
+    """bool subclasses int; a bool literal must raise rather than act as 1/0."""
+    panels = _panels(small_universe)
+    sid = pd.Series("d", index=small_universe["X"].index)
+    with pytest.raises(ValueError):
+        evaluate_expr("ts_mean(close, True)", panels, sid)
+
+
+def _vwap_panel(bars: dict):
+    """Build a session-anchored vwap panel (per-symbol session_id), as
+    FactorStrategy does internally."""
+    from alpha.factors import ops
+
+    cols = {}
+    for s, df in bars.items():
+        et = df.index.tz_convert("US/Eastern")
+        sid_s = pd.Series(et.normalize().strftime("%Y-%m-%d"), index=df.index)
+        cols[s] = ops.vwap(df, session_id=sid_s)
+    return pd.DataFrame(cols)
+
+
+def test_factor_strategy_vwap_panel(sample_universe):
+    """An expression using `vwap` resolves and produces a clipped panel; the
+    vwap panel is session-anchored (resets cumulation at each session start)."""
+    strat = FactorStrategy({"expr": "close / vwap - 1"})
+    sig = strat.generate_signals(sample_universe)
+    assert sig.shape[1] == len(sample_universe)
+    assert sig.max().max() <= 1.0
+    assert sig.min().min() >= -1.0
+
+    # vwap is session-anchored: at the first bar of each session the cumulative
+    # vwap equals that bar's own typical price (H+L+C)/3.
+    sym = "S00"
+    df = sample_universe[sym]
+    et = df.index.tz_convert("US/Eastern")
+    sid = pd.Series(et.normalize().strftime("%Y-%m-%d"), index=df.index)
+    vw = _vwap_panel(sample_universe)[sym]
+    typical = (df["high"] + df["low"] + df["close"]) / 3.0
+    first_idx = sid.groupby(sid.values, sort=False).head(1).index
+    for ts in first_idx:
+        assert vw.loc[ts] == pytest.approx(typical.loc[ts])

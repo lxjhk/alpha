@@ -16,15 +16,22 @@ import pandas as pd
 from alpha.factors import ops
 from alpha.strategy.base import BaseStrategy
 
+# Whitelisted operators callable from expressions. `neutralize` is intentionally
+# NOT here: it requires a `groups` Series that an expression cannot supply, so
+# calling it would raise TypeError (violating evaluate_expr's "invalid input ->
+# ValueError" contract). It remains available as a library op for programmatic use.
 _OPS = {
     name: getattr(ops, name)
     for name in [
-        "rank", "zscore", "scale", "demean", "winsorize", "neutralize",
+        "rank", "zscore", "scale", "demean", "winsorize",
         "delay", "ts_delta", "ts_mean", "ts_std", "ts_zscore", "ts_rank",
         "ts_min", "ts_max", "decay_linear", "ts_corr", "returns",
     ]
 }
-_BAR_FIELDS = {"open", "high", "low", "close", "volume"}
+# Named panels resolvable as bare Names in expressions. open/high/low/close/volume
+# are raw bar fields; vwap and dollar_volume are precomputed (session-anchored)
+# panels assembled by FactorStrategy.generate_signals.
+_BAR_FIELDS = {"open", "high", "low", "close", "volume", "vwap", "dollar_volume"}
 # ts ops that accept the injected session_id keyword.
 _SESSION_OPS = {
     "delay", "ts_delta", "ts_mean", "ts_std", "ts_zscore", "ts_rank",
@@ -47,6 +54,9 @@ def evaluate_expr(
     session_id:
         Per-row session label Series (same index as panels). Injected into all
         session-aware ops so windows reset at session boundaries.
+
+    Supported operators: binary ``+ - * / **`` and unary ``+ -``. The ``**``
+    (power) operator is supported in addition to the four basic arithmetic ops.
 
     Returns
     -------
@@ -85,7 +95,9 @@ class _Evaluator:
         return method(node)
 
     def visit_Constant(self, node):
-        if isinstance(node.value, (int, float)):
+        # bool is a subclass of int; reject it so True/False can't masquerade
+        # as 1/0 (e.g. ts_mean(close, True) silently using window=1).
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
             return node.value
         raise ValueError(f"disallowed literal: {node.value!r}")
 
@@ -159,17 +171,30 @@ class FactorStrategy(BaseStrategy):
     Signal = clip(evaluate_expr(expr, bar_panels, session_id), -1, 1).
     """
 
+    @staticmethod
+    def _session_id(index: pd.DatetimeIndex) -> pd.Series:
+        et = index.tz_convert("US/Eastern")
+        return pd.Series(et.normalize().strftime("%Y-%m-%d"), index=index)
+
     def generate_signals(self, bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
         expr = self.params["expr"]
         fields = ["open", "high", "low", "close", "volume"]
         panels = {
             f: pd.DataFrame({s: df[f] for s, df in bars.items()}) for f in fields
         }
+        # Precompute derived panels (session-anchored per symbol) so expressions
+        # like `close / vwap - 1` resolve `vwap`/`dollar_volume` as bare Names.
+        vwap_cols = {}
+        dv_cols = {}
+        for s, df in bars.items():
+            sid_s = self._session_id(df.index)
+            vwap_cols[s] = ops.vwap(df, session_id=sid_s)
+            dv_cols[s] = ops.dollar_volume(df)
+        panels["vwap"] = pd.DataFrame(vwap_cols)
+        panels["dollar_volume"] = pd.DataFrame(dv_cols)
+
         ref_index = panels["close"].index
-        et = ref_index.tz_convert("US/Eastern")
-        session_id = pd.Series(
-            et.normalize().strftime("%Y-%m-%d"), index=ref_index
-        )
+        session_id = self._session_id(ref_index)
         raw = evaluate_expr(expr, panels, session_id)
         if np.isscalar(raw):
             raw = pd.DataFrame(
