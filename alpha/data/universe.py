@@ -19,8 +19,13 @@ class LiquidityFilter:
             df = bars.get(sym)
             if df is None or df.empty:
                 continue
-            dollar_vol = (df["close"] * df["volume"]).sum()
-            n_days = max(1, df.index.normalize().nunique())
+            # Trailing window: keep only rows from the LAST `lookback_days`
+            # unique calendar days, then average dollar volume across them.
+            days = df.index.normalize()
+            recent_days = pd.Index(days.unique()).sort_values()[-lookback_days:]
+            window = df[days.isin(recent_days)]
+            dollar_vol = (window["close"] * window["volume"]).sum()
+            n_days = max(1, len(recent_days))
             adv = dollar_vol / n_days
             if adv >= min_adv_usd:
                 keep.append(sym)

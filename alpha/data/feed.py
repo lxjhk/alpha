@@ -10,6 +10,7 @@ import asyncio
 from datetime import date
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 
 from alpha.data.universe import LiquidityFilter
@@ -27,14 +28,14 @@ class DataFeed:
         cache,
         fwd_store,
         calendar,
-        horizons=[1, 5, 10, 20, 60],
+        horizons: list[int] | None = None,
         read_only: bool = False,
     ):
         self.client = client
         self.cache = cache
         self.fwd_store = fwd_store
         self.calendar = calendar
-        self.horizons = horizons
+        self.horizons = horizons if horizons is not None else [1, 5, 10, 20, 60]
         self.read_only = read_only
         self._liquidity = LiquidityFilter()
 
@@ -76,7 +77,11 @@ class DataFeed:
     def get(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         try:
             cached = self.cache.get(symbol, start, end)
-        except Exception:
+        except duckdb.IOException:
+            # The only legitimate "treat as miss" case: a read_only DB file
+            # that does not exist yet. Any other error must propagate so a
+            # corrupted/buggy cache read is never silently re-fetched (which in
+            # write mode would overwrite existing cached data via cache.put).
             cached = None
         if cached is not None and not cached.empty:
             return cached
@@ -92,7 +97,8 @@ class DataFeed:
         for sym in symbols:
             try:
                 cached = self.cache.get(sym, start, end)
-            except Exception:
+            except duckdb.IOException:
+                # See get(): only the not-yet-created read_only DB is a miss.
                 cached = None
             if cached is None or cached.empty:
                 if self.read_only:

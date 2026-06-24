@@ -90,3 +90,41 @@ def test_from_paths_builds_working_read_only_feed(tmp_db_path):
     # Read-only feed refuses to fetch a missing symbol.
     with pytest.raises(RuntimeError, match="alpha data fetch"):
         feed.get("MISSING", date(2024, 1, 2), date(2024, 1, 2))
+
+
+def test_shared_file_holds_bars_and_forward_returns(tmp_db_path):
+    # Per contract §2.1, bars AND forward returns live in ONE data.duckdb —
+    # exactly what from_paths(data_db_path) points both stores at. Verify a
+    # single file holds both tables with no name collision or lock conflict.
+    cache = DataCache(tmp_db_path)
+    fwd = ForwardReturnStore(tmp_db_path)
+    cal = TradingCalendar()
+    bars = make_bars("AAA", n_bars=390, seed=1)
+    cache.put("AAA", bars)
+    fwd.precompute("AAA", bars, cal, horizons=[5])
+
+    feed = DataFeed(
+        client=None, cache=cache, fwd_store=fwd, calendar=cal, read_only=False
+    )
+    out = feed.get("AAA", date(2024, 1, 2), date(2024, 1, 2))
+    assert len(out) == 390
+    panel = feed.forward_returns(["AAA"], date(2024, 1, 2), date(2024, 1, 2), horizon=5)
+    assert "AAA" in panel.columns
+    assert len(panel) == 390
+
+
+def test_from_paths_read_only_reads_forward_returns(tmp_db_path):
+    # Write bars + forward returns to the single shared file, then read forward
+    # returns back through a from_paths read-only worker feed.
+    cache = DataCache(tmp_db_path)
+    fwd = ForwardReturnStore(tmp_db_path)
+    cal = TradingCalendar()
+    bars = make_bars("AAA", n_bars=390, seed=1)
+    cache.put("AAA", bars)
+    fwd.precompute("AAA", bars, cal, horizons=[5])
+
+    feed = DataFeed.from_paths(tmp_db_path)
+    assert feed.read_only is True
+    panel = feed.forward_returns(["AAA"], date(2024, 1, 2), date(2024, 1, 2), horizon=5)
+    assert "AAA" in panel.columns
+    assert len(panel) == 390
