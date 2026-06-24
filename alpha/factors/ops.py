@@ -38,11 +38,15 @@ def winsorize(x: pd.DataFrame, p: float = 0.01) -> pd.DataFrame:
 
 
 def neutralize(x: pd.DataFrame, groups: pd.Series) -> pd.DataFrame:
+    unmapped = [c for c in x.columns if c not in groups.index or pd.isna(groups.get(c))]
+    if unmapped:
+        raise ValueError(
+            f"neutralize: symbols not present in groups: {unmapped}. "
+            "Every column must be mapped to a group (no silent passthrough)."
+        )
     out = x.copy()
-    for g in groups.dropna().unique():
+    for g in groups.loc[list(x.columns)].unique():
         cols = [c for c in x.columns if groups.get(c) == g]
-        if not cols:
-            continue
         out[cols] = x[cols].sub(x[cols].mean(axis=1), axis=0)
     return out
 
@@ -133,9 +137,16 @@ def returns(close: pd.DataFrame, w: int = 1, session_id: pd.Series | None = None
     return _apply_ts(close, session_id, lambda g: g / g.shift(w) - 1.0)
 
 
-def vwap(bars: pd.DataFrame) -> pd.Series:
+def vwap(bars: pd.DataFrame, session_id: pd.Series | None = None) -> pd.Series:
     typical = (bars["high"] + bars["low"] + bars["close"]) / 3.0
-    return (typical * bars["volume"]).cumsum() / bars["volume"].cumsum()
+    pv = typical * bars["volume"]
+    vol = bars["volume"]
+    if session_id is None:
+        return pv.cumsum() / vol.cumsum()
+    sid = session_id.reindex(bars.index)
+    num = pv.groupby(sid.values, group_keys=False).cumsum()
+    den = vol.groupby(sid.values, group_keys=False).cumsum()
+    return num / den
 
 
 def dollar_volume(bars: pd.DataFrame) -> pd.Series:

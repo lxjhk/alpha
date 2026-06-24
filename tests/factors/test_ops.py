@@ -80,3 +80,32 @@ def test_dollar_volume_helper():
     )
     dv = ops.dollar_volume(bars)
     np.testing.assert_allclose(dv.values, [1000.0, 4000.0])
+
+
+def test_vwap_resets_per_session():
+    idx = pd.date_range("2024-01-02 14:30", periods=4, freq="1min", tz="UTC")
+    bars = pd.DataFrame(
+        {
+            "high": [11.0, 13.0, 21.0, 23.0],
+            "low": [9.0, 11.0, 19.0, 21.0],
+            "close": [10.0, 12.0, 20.0, 22.0],
+            "volume": [100.0, 100.0, 100.0, 100.0],
+        },
+        index=idx,
+    )
+    sid = pd.Series(["d1", "d1", "d2", "d2"], index=idx)
+    v = ops.vwap(bars, session_id=sid)
+    # first bar of session 2 == its own typical price (not blended with session 1)
+    typical_s2_first = (21.0 + 19.0 + 20.0) / 3.0
+    np.testing.assert_allclose(v.iloc[2], typical_s2_first)
+
+
+def test_neutralize_raises_on_unmapped_symbol():
+    p = _panel({"A": [1.0], "B": [3.0], "C": [5.0]})
+    groups = pd.Series({"A": "g1", "B": "g1"})  # C is unmapped
+    try:
+        ops.neutralize(p, groups)
+    except ValueError as e:
+        assert "C" in str(e)
+    else:
+        raise AssertionError("expected ValueError for unmapped symbol 'C'")
