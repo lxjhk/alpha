@@ -33,7 +33,9 @@ class TradingCalendar:
     def is_session_open(self, index: pd.DatetimeIndex) -> pd.Series:
         et = self._eastern(index)
         weekday_ok = et.weekday < 5
-        times = et.time
-        in_hours = [(_OPEN <= ti < _CLOSE) for ti in times]
-        out = [bool(w and h) for w, h in zip(weekday_ok, in_hours)]
-        return pd.Series(out, index=index, name="is_session_open")
+        mins = et.hour * 60 + et.minute
+        open_min = _OPEN.hour * 60 + _OPEN.minute
+        close_min = _CLOSE.hour * 60 + _CLOSE.minute
+        in_hours = (mins >= open_min) & (mins < close_min)
+        out = weekday_ok & in_hours
+        return pd.Series(out, index=index, name="is_session_open").astype(bool)

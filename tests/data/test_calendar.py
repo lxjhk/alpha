@@ -40,3 +40,18 @@ def test_is_session_open_weekend_closed():
     # 2024-01-06 is a Saturday.
     idx = _idx("2024-01-06T15:00:00Z")
     assert not cal.is_session_open(idx).iloc[0]
+
+
+def test_dst_crossing_eastern_local_is_correct():
+    cal = TradingCalendar()
+    # US DST starts Sun 2024-03-10. Mon 2024-03-11 is the first weekday on EDT
+    # (UTC-4), so 13:30 UTC == 09:30 EDT -> session open. Under EST (UTC-5) the
+    # same 13:30 UTC would be 08:30 (pre-market closed), so a green result here
+    # proves the conversion is DST-aware rather than a fixed offset.
+    idx = _idx("2024-03-11T13:30:00Z")
+    assert cal.is_session_open(idx).iloc[0]
+    assert cal.session_id(idx).iloc[0] == "2024-03-11"
+
+    # Contrast: a winter (EST) date at the same 13:30 UTC is 08:30 ET -> closed.
+    est_idx = _idx("2024-01-02T13:30:00Z")
+    assert not cal.is_session_open(est_idx).iloc[0]
