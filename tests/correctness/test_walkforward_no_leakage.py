@@ -46,7 +46,13 @@ def test_train_params_unchanged_when_test_data_altered():
     walk_forward(lambda: _MeanML(), altered, train_bars=40, test_bars=20, step=20)
     after = {k: dict(v) for k, v in _MeanML.fitted_means.items()}
 
+    # common_keys = the train-window keys (each window's last train timestamp)
+    # present in BOTH runs. Train windows are identical across runs, so all
+    # keys should match; the test-window mutation must not perturb ANY of them.
     common_keys = set(baseline) & set(after)
     assert common_keys
     unchanged = [k for k in common_keys if baseline[k] == after[k]]
-    assert unchanged, "no train-window fit was leakage-free"
+    assert len(unchanged) == len(common_keys), (
+        "test-window data leaked into a train-window fit: "
+        f"{len(common_keys) - len(unchanged)} of {len(common_keys)} windows changed"
+    )
