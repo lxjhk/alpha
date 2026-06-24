@@ -31,6 +31,19 @@ async def test_get_bars_parses_into_utc_panel():
     assert str(df.index.tz) == "UTC"
     assert len(df) == 2
     assert df["close"].iloc[0] == 100.5
+    assert df["volume"].dtype == "int64"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_get_bars_4xx_not_retried():
+    route = respx.get(url__regex=rf".*{BARS_ENDPOINT.format(symbol='AAPL')}.*").mock(
+        return_value=httpx.Response(404)
+    )
+    client = MassiveAPIClient(api_key="k")
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.get_bars("AAPL", date(2024, 1, 2), date(2024, 1, 2))
+    assert route.call_count == 1
 
 
 @respx.mock

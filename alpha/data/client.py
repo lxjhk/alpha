@@ -57,7 +57,7 @@ class MassiveAPIClient:
                 "high": df[FIELD_HIGH].astype(float),
                 "low": df[FIELD_LOW].astype(float),
                 "close": df[FIELD_CLOSE].astype(float),
-                "volume": df[FIELD_VOLUME].astype(float),
+                "volume": df[FIELD_VOLUME].astype("int64"),
             }
         )
         idx = pd.to_datetime(df[FIELD_TS], utc=True)
@@ -86,6 +86,14 @@ class MassiveAPIClient:
                     resp.raise_for_status()
                     return self._parse_response(resp.json())
                 except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                    # 4xx are client errors (bad symbol, unauthorized, invalid
+                    # date) — not transient, so re-raise immediately without
+                    # burning retries. Only 5xx and transport errors retry.
+                    if (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code < 500
+                    ):
+                        raise
                     last_exc = exc
                     if attempt == _MAX_RETRIES - 1:
                         break
@@ -103,7 +111,8 @@ class MassiveAPIClient:
 
 def _empty_bars() -> pd.DataFrame:
     idx = pd.DatetimeIndex([], tz="UTC", name="timestamp")
+    dtypes = {"open": float, "high": float, "low": float, "close": float, "volume": "int64"}
     return pd.DataFrame(
-        {c: pd.Series(dtype=float) for c in ["open", "high", "low", "close", "volume"]},
+        {c: pd.Series(dtype=dt) for c, dt in dtypes.items()},
         index=idx,
     )
