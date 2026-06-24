@@ -1,11 +1,14 @@
 """DuckDB-backed write-once / read-many bar store.
 
 Table ``bars(symbol, ts, open, high, low, close, volume)``, PK (symbol, ts).
+Companion table ``cached_dates(symbol, day)``, PK (symbol, day), records which
+UTC calendar days have been ingested so ``missing_ranges`` can detect interior
+gaps (and ``get`` can return ``None`` when any requested day is uncached).
 Workers open it ``read_only=True`` — DuckDB allows unlimited concurrent readers.
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
@@ -17,6 +20,11 @@ CREATE TABLE IF NOT EXISTS bars (
     ts TIMESTAMPTZ,
     open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE,
     PRIMARY KEY (symbol, ts)
+);
+CREATE TABLE IF NOT EXISTS cached_dates (
+    symbol VARCHAR,
+    day DATE,
+    PRIMARY KEY (symbol, day)
 );
 """
 
@@ -41,8 +49,14 @@ class DataCache:
         rows = rows.rename(columns={rows.columns[0]: "ts"})
         rows["symbol"] = symbol
         rows = rows[["symbol", "ts", "open", "high", "low", "close", "volume"]]
+        # Distinct UTC calendar days present in this frame.
+        days = pd.DataFrame(
+            {
+                "symbol": symbol,
+                "day": pd.DatetimeIndex(df.index).tz_convert("UTC").normalize().date,
+            }
+        ).drop_duplicates()
         con = self._connect()
-        con.execute(_SCHEMA)
         con.register("incoming", rows)
         con.execute(
             "DELETE FROM bars WHERE symbol = ? AND ts IN (SELECT ts FROM incoming)",
@@ -50,9 +64,15 @@ class DataCache:
         )
         con.execute("INSERT INTO bars SELECT * FROM incoming")
         con.unregister("incoming")
+        con.register("incoming_days", days)
+        con.execute("INSERT OR IGNORE INTO cached_dates SELECT * FROM incoming_days")
+        con.unregister("incoming_days")
         con.close()
 
     def get(self, symbol: str, start: date, end: date) -> pd.DataFrame | None:
+        # Honor the contract: None if ANY requested day is uncached.
+        if self.missing_ranges(symbol, start, end):
+            return None
         con = self._connect()
         try:
             q = (
@@ -69,12 +89,38 @@ class DataCache:
         idx.name = "timestamp"
         df = df.drop(columns=["ts"])
         df.index = pd.DatetimeIndex(idx)
+        df["volume"] = df["volume"].astype("int64")
         return df
 
     def missing_ranges(
         self, symbol: str, start: date, end: date
     ) -> list[tuple[date, date]]:
-        existing = self.get(symbol, start, end)
-        if existing is None or existing.empty:
-            return [(start, end)]
-        return []
+        con = self._connect()
+        try:
+            rows = con.execute(
+                "SELECT day FROM cached_dates "
+                "WHERE symbol = ? AND day >= ? AND day <= ? ORDER BY day",
+                [symbol, start, end],
+            ).fetchall()
+        finally:
+            con.close()
+        cached = {r[0] for r in rows}
+        # Walk the requested span day by day, grouping consecutive uncached
+        # days into contiguous (range_start, range_end) tuples.
+        ranges: list[tuple[date, date]] = []
+        run_start: date | None = None
+        prev: date | None = None
+        day = start
+        while day <= end:
+            if day not in cached:
+                if run_start is None:
+                    run_start = day
+                prev = day
+            else:
+                if run_start is not None:
+                    ranges.append((run_start, prev))
+                    run_start = None
+            day = day + timedelta(days=1)
+        if run_start is not None:
+            ranges.append((run_start, prev))
+        return ranges
