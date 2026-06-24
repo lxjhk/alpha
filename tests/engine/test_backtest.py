@@ -159,25 +159,89 @@ def test_costs_reduce_returns():
 
 
 # ---------------------------------------------------------------------------
-# Session-aware returns test
+# Session-aware returns test (verified through the public run() API)
 # ---------------------------------------------------------------------------
 
 def test_session_aware_returns_no_overnight_jump():
-    """First bar of each session must have 0 asset return (no overnight gap)."""
-    # make_bars with n_bars=400 spans 2 sessions (390 + 10 bars)
+    """The session-boundary bar must contribute NO portfolio return.
+
+    With a single symbol held at constant full weight, the portfolio return at
+    bar t equals the (session-aware) asset return at t. At the first bar of the
+    second session (bar 390) the engine must inject 0 — NOT the raw overnight
+    close-to-close return — so the equity must not step there.
+    """
+    # 400 bars spans 2 sessions (390 + 10) per make_bars.
     bars = {"X": make_bars("X", n_bars=400, seed=7)}
     idx = bars["X"].index
     sig = pd.DataFrame({"X": np.ones(len(idx))}, index=idx)
 
-    # Import internal helper to check asset returns
-    from alpha.engine.backtest import _asset_returns, _close_panel
-    close = _close_panel(bars, ["X"]).reindex(idx)
-    aret = _asset_returns(close)
+    res = BacktestEngine(
+        position_sizing="signal_proportional", commission_bps=0.0, slippage_bps=0.0
+    ).run(sig, bars)
 
-    # Find first bar of second session (bar 390)
-    assert aret["X"].iloc[390] == 0.0, (
-        f"Expected 0 return at session boundary, got {aret['X'].iloc[390]}"
+    # Portfolio return realized AT bar 390 = W[389] * asset_ret[390].
+    # asset_ret[390] is session-aware → 0, so equity must not change 389→390.
+    eq = res.equity_curve
+    np.testing.assert_allclose(eq.iloc[390], eq.iloc[389], rtol=1e-12, atol=0.0,
+                               err_msg="Overnight gap leaked into PnL at session boundary")
+
+    # And the raw overnight gap (close[390]/close[389]-1) is genuinely nonzero,
+    # so the test is meaningful (it would have stepped if the gap were counted).
+    raw_gap = bars["X"]["close"].iloc[390] / bars["X"]["close"].iloc[389] - 1.0
+    assert abs(raw_gap) > 0.0
+
+
+# ---------------------------------------------------------------------------
+# Calendar usage test (point 2)
+# ---------------------------------------------------------------------------
+
+def test_engine_uses_calendar_for_sessions():
+    """Passing an explicit TradingCalendar matches the default, and both produce
+    session-aware behavior (no overnight jump at the session boundary)."""
+    from alpha.data.calendar import TradingCalendar
+
+    bars = {"X": make_bars("X", n_bars=400, seed=11)}
+    idx = bars["X"].index
+    sig = pd.DataFrame({"X": np.ones(len(idx))}, index=idx)
+
+    res_default = BacktestEngine(commission_bps=0.0).run(sig, bars)
+    res_explicit = BacktestEngine(commission_bps=0.0, calendar=TradingCalendar()).run(
+        sig, bars
     )
+
+    np.testing.assert_allclose(
+        res_default.equity_curve.values,
+        res_explicit.equity_curve.values,
+        rtol=1e-12,
+        err_msg="Explicit calendar produced different result than the default",
+    )
+    # Session-aware: no step at the session boundary (bar 390).
+    eq = res_explicit.equity_curve
+    np.testing.assert_allclose(eq.iloc[390], eq.iloc[389], rtol=1e-12)
+
+
+def test_engine_raises_on_tz_naive_index():
+    """A tz-naive index must raise a clear error naming the requirement."""
+    bars = {"X": make_bars("X", n_bars=30, seed=3)}
+    idx = bars["X"].index.tz_localize(None)  # strip tz
+    sig = pd.DataFrame({"X": np.ones(len(idx))}, index=idx)
+    bars_naive = {"X": bars["X"].set_axis(idx)}
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        BacktestEngine().run(sig, bars_naive)
+
+
+# ---------------------------------------------------------------------------
+# Nonzero-cost at bar 0 (point 3)
+# ---------------------------------------------------------------------------
+
+def test_nonzero_cost_charges_initial_entry_at_bar_0():
+    """The initial entry turnover IS charged at t0 — equity dips below capital."""
+    sig, bars = _two_symbol_setup()
+    res = BacktestEngine(
+        initial_capital=1_000_000, commission_bps=10.0, slippage_bps=10.0
+    ).run(sig, bars)
+    assert res.equity_curve.iloc[0] < 1_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -190,14 +254,27 @@ def _equivalence_params():
         {"position_sizing": "equal_weight", "commission_bps": 0.0, "slippage_bps": 0.0},
         {"position_sizing": "signal_proportional", "commission_bps": 5.0, "slippage_bps": 3.0},
         {"position_sizing": "equal_weight", "commission_bps": 5.0, "slippage_bps": 3.0},
+        # daily rebalance exercises the independent rebalance-hold logic
+        {"position_sizing": "signal_proportional", "rebalance_freq": "daily", "commission_bps": 2.0, "slippage_bps": 1.0},
+        {"position_sizing": "equal_weight", "rebalance_freq": "daily", "commission_bps": 0.0, "slippage_bps": 0.0},
+        # max_positions exercises the independent top-|signal| masking/ranking
+        {"position_sizing": "signal_proportional", "max_positions": 2, "commission_bps": 1.0, "slippage_bps": 1.0},
+        {"position_sizing": "equal_weight", "max_positions": 1, "commission_bps": 0.0, "slippage_bps": 0.0},
     ]
 
 
 @pytest.mark.parametrize("kwargs", _equivalence_params())
 def test_engine_equals_reference_run(kwargs):
     """BacktestEngine.run must match reference_run equity_curve to 1e-9 (no look-ahead,
-    same cost model, same lag). This is the core correctness guarantee."""
-    sig, bars = _three_symbol_setup(n_bars=80)
+    same cost model, same lag). This is the core correctness guarantee.
+
+    reference_run is INDEPENDENT (shares no session/weight/rebalance helper with
+    run), so this validates session-aware returns, weight normalization, the
+    daily-rebalance hold, and max_positions ranking — not merely the NAV
+    accumulation arithmetic.
+    """
+    # Multi-session data (450 bars > 390) exercises the session-boundary logic.
+    sig, bars = _three_symbol_setup(n_bars=450)
     engine = BacktestEngine(**kwargs)
     res_vec = engine.run(sig, bars)
     res_ref = reference_run(sig, bars, **kwargs)
