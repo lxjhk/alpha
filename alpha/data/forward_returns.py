@@ -66,7 +66,6 @@ class ForwardReturnStore:
             )
         out = pd.concat(frames, ignore_index=True)
         con = self._connect()
-        con.execute(_SCHEMA)
         con.register("incoming", out)
         con.execute(
             "DELETE FROM fwd WHERE symbol = ? AND ts IN (SELECT ts FROM incoming) "
@@ -83,14 +82,18 @@ class ForwardReturnStore:
         con = self._connect()
         try:
             placeholders = ",".join(["?"] * len(symbols))
-            end_excl = pd.Timestamp(end) + pd.Timedelta(days=1)
+            # Stored ts is TIMESTAMPTZ (UTC). Bounds MUST be tz-aware UTC, else
+            # DuckDB coerces naive timestamps using the session's LOCAL tz and
+            # silently shifts the window by the local offset on non-UTC machines.
+            start_utc = pd.Timestamp(start, tz="UTC")
+            end_excl = pd.Timestamp(end, tz="UTC") + pd.Timedelta(days=1)
             q = (
                 f"SELECT ts, symbol, fwd_return FROM fwd "
                 f"WHERE horizon = ? AND symbol IN ({placeholders}) "
                 f"AND ts >= ? AND ts < ? ORDER BY ts"
             )
             df = con.execute(
-                q, [horizon, *symbols, pd.Timestamp(start), end_excl]
+                q, [horizon, *symbols, start_utc, end_excl]
             ).fetchdf()
         finally:
             con.close()

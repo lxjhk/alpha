@@ -32,15 +32,31 @@ def test_last_h_bars_of_session_are_null(tmp_db_path):
 
 
 def test_does_not_cross_overnight_gap(tmp_db_path):
+    h = 3
     cal = TradingCalendar()
     bars = make_bars("AAA", n_bars=780, seed=1)  # two sessions
     store = ForwardReturnStore(tmp_db_path)
-    store.precompute("AAA", bars, cal, horizons=[3])
-    panel = store.get_panel(["AAA"], date(2024, 1, 2), date(2024, 1, 5), horizon=3)
+    store.precompute("AAA", bars, cal, horizons=[h])
+    panel = store.get_panel(["AAA"], date(2024, 1, 2), date(2024, 1, 5), horizon=h)
     got = panel["AAA"].reindex(bars.index)
     sid = cal.session_id(bars.index)
-    last3_of_s1 = bars.index[sid == sid.iloc[0]][-3:]
-    assert got.loc[last3_of_s1].isna().all()
+    close = bars["close"]
+
+    # The last h bars of EACH session must be NULL (cannot look into next session).
+    for label in sid.unique():
+        last_h = bars.index[sid == label][-h:]
+        assert got.loc[last_h].isna().all()
+
+    # Positive assertions: interior (non-boundary) bars MUST be non-NaN and
+    # equal the within-session forward return. This kills a degenerate
+    # all-NaN implementation that would otherwise pass the NaN-position checks.
+    expected = close.groupby(sid.values).shift(-h) / close - 1.0
+    interior = got[expected.notna()]
+    assert len(interior) > 0
+    assert interior.notna().all()  # every non-boundary bar has a value
+    np.testing.assert_allclose(
+        interior.values, expected[expected.notna()].values, rtol=1e-9
+    )
 
 
 def test_panel_multi_symbol_columns(tmp_db_path):
