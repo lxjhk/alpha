@@ -22,6 +22,11 @@ def test_fwd_return_null_at_session_end(tmp_db_path):
     got = panel["A"].reindex(bars.index)
     sid = cal.session_id(bars.index)
     last5_s1 = bars.index[sid == sid.iloc[0]][-5:]
+    # Guard against a vacuous pass: if the fixture date range ever drifts the
+    # panel could be empty and isna().all() would pass trivially. Require that
+    # the panel has data and the slice under test is exactly the last 5 bars.
+    assert not panel["A"].dropna().empty, "panel has no forward returns at all"
+    assert len(last5_s1) == 5
     assert got.loc[last5_s1].isna().all()
 
 
