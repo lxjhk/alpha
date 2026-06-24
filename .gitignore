@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.hypothesis/
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+data/*.duckdb
+data/*.duckdb.wal
+results/*/
+!results/.gitkeep
+.DS_Store
+.env
