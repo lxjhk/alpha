@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alpha"
+version = "0.1.0"
+description = "IC-first alpha research platform on 1-minute US-equity bars"
+requires-python = ">=3.11"
+dependencies = [
+    "pandas>=2.0",
+    "numpy>=1.26",
+    "polars>=0.20",
+    "pyarrow>=14",
+    "duckdb>=0.10",
+    "plotly>=5.18",
+    "dash>=2.14",
+    "dash-bootstrap-components>=1.5",
+    "pydantic>=2.5",
+    "httpx>=0.26",
+    "click>=8.1",
+    "scikit-learn>=1.4",
+    "statsmodels>=0.14",
+    "scipy>=1.11",
+    "rich>=13.7",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "respx>=0.20",
+    "hypothesis>=6.98",
+]
+
+[project.scripts]
+alpha = "alpha.cli:cli"
+
+[tool.setuptools.packages.find]
+include = ["alpha*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
