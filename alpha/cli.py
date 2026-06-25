@@ -17,6 +17,46 @@ from pathlib import Path
 
 import click
 
+# ---------------------------------------------------------------------------
+# .env auto-loader (no external dependencies)
+# ---------------------------------------------------------------------------
+
+
+def _load_dotenv(env_path: Path | None = None) -> None:
+    """Load KEY=VALUE lines from a .env file into os.environ.
+
+    - Does NOT override variables that are already set in the environment.
+    - Silently does nothing if the file does not exist.
+    - Never logs or prints the values loaded (credentials safety).
+    """
+    if env_path is None:
+        # Repo root: directory containing this file's package → two levels up.
+        env_path = Path(__file__).parent.parent / ".env"
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        # Skip blanks and comments
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        # Strip surrounding quotes (single or double)
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        # Do NOT override a pre-set env var
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+# Load .env at module import time so every CLI command picks up credentials.
+_load_dotenv()
+
 import alpha.api as api
 from alpha.experiment.config import ExperimentConfig
 from alpha.experiment.executor import LocalExecutor

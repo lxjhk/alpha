@@ -1,12 +1,13 @@
 """Tests for alpha/cli.py — Click CLI entry point (contract §4.9, Task 14)."""
 import json
+import os
 from pathlib import Path
 
 import pandas as pd
 import pytest
 from click.testing import CliRunner
 
-from alpha.cli import cli
+from alpha.cli import cli, _load_dotenv
 
 
 def _write_completed(results_dir: Path, eid: str, **metrics):
@@ -323,3 +324,64 @@ def test_search_ranks_only_its_own_batch(tmp_results_dir: Path, tmp_path: Path, 
     # Ranked survivors must be drawn ONLY from this search's own ids.
     assert set(out["ranked"]).issubset(set(captured["ids"]))
     assert "preexisting" not in out["ranked"]
+
+
+# ---- .env auto-loader -------------------------------------------------------
+
+
+def test_dotenv_loader_sets_env_vars(tmp_path: Path, monkeypatch):
+    """_load_dotenv reads KEY=VALUE lines and sets them into os.environ."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "MASSIVE_API_KEY=test_key_value\n"
+        "MASSIVE_API_URL=https://api.massive.com/v3\n"
+        "ALPHA_CUSTOM_VAR=hello\n"
+        "# this is a comment\n"
+        "\n"
+        "QUOTED_VAR=\"quoted_value\"\n"
+    )
+    # Make sure none of these are set before loading
+    for key in ("MASSIVE_API_KEY", "MASSIVE_API_URL", "ALPHA_CUSTOM_VAR", "QUOTED_VAR"):
+        monkeypatch.delenv(key, raising=False)
+
+    _load_dotenv(env_file)
+
+    assert os.environ.get("MASSIVE_API_KEY") == "test_key_value"
+    assert os.environ.get("MASSIVE_API_URL") == "https://api.massive.com/v3"
+    assert os.environ.get("ALPHA_CUSTOM_VAR") == "hello"
+    assert os.environ.get("QUOTED_VAR") == "quoted_value"
+
+
+def test_dotenv_loader_does_not_override_existing_env(tmp_path: Path, monkeypatch):
+    """_load_dotenv must NOT override a variable that is already set."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("MASSIVE_API_KEY=from_dotenv\n")
+
+    # Pre-set the variable
+    monkeypatch.setenv("MASSIVE_API_KEY", "pre_existing_value")
+
+    _load_dotenv(env_file)
+
+    # Must NOT have been overwritten
+    assert os.environ["MASSIVE_API_KEY"] == "pre_existing_value"
+
+
+def test_dotenv_loader_handles_missing_file(tmp_path: Path):
+    """_load_dotenv with a non-existent file raises no error."""
+    missing = tmp_path / ".env.nonexistent"
+    # Should complete without raising
+    _load_dotenv(missing)
+
+
+def test_dotenv_loader_handles_comments_and_blanks(tmp_path: Path, monkeypatch):
+    """Comments and blank lines in .env are silently ignored."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# full-line comment\n"
+        "\n"
+        "  # indented comment\n"
+        "VALID_KEY=valid_value\n"
+    )
+    monkeypatch.delenv("VALID_KEY", raising=False)
+    _load_dotenv(env_file)
+    assert os.environ.get("VALID_KEY") == "valid_value"
