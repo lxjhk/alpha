@@ -16,10 +16,10 @@ hypotheses that feed the next Researcher round.
 ## Tools (the ONLY interfaces you may use)
 
 - `alpha.api.evaluate(experiment_id) -> dict` — the decision-ready summary. Contractually
-  guaranteed to return EXACTLY these keys: `id`, `ic_ir_oos`, `ic_mean_oos`, `ic_tstat_oos`,
+  guaranteed to return AT LEAST these keys: `id`, `ic_ir_oos`, `ic_mean_oos`, `ic_tstat_oos`,
   `deflated_sharpe`, `max_corr_to_library`, `ic_decay` (dict: horizon -> mean IC),
-  `ic_decay_sane` (bool), `n_trials`. Rely on these directly — no fallback guessing. CLI:
-  `alpha evaluate <experiment_id> --json`.
+  `ic_decay_sane` (bool), `n_trials`. Rely on these directly — no fallback guessing; ignore any
+  extra keys a future version may add. CLI: `alpha evaluate <experiment_id> --json`.
 - `alpha.api.write_verdict(experiment_id, verdict: dict) -> None` — persist the verdict.
   CLI: there is no separate verdict CLI; use the SDK.
 - `alpha.api.promote(experiment_id) -> None` — copy a survivor into `results/promoted/`.
