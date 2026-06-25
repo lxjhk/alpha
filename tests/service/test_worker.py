@@ -212,3 +212,71 @@ def test_run_worker_drain_processes_all_then_exits(tmp_results_dir: Path, tmp_pa
         assert meta["status"] == "completed"
     # all running markers cleared
     assert not list((tmp_results_dir / "_queue" / "running").glob("*.json"))
+
+
+# ---------------------------------------------------------------------------
+# Teeth test for Fix 2: heartbeated running marker is NOT requeued; stale one IS.
+#
+# The property tested: "an actively-running long job is not requeued."
+# We exercise JobQueue.heartbeat() directly (the mechanism _drain_once uses
+# via its background thread) rather than spawning a real long-running child —
+# this makes the test fast, deterministic, and isolated.
+# ---------------------------------------------------------------------------
+
+def test_heartbeated_running_marker_is_not_requeued(tmp_results_dir: Path):
+    """A running marker that is heartbeated (mtime kept fresh) must NOT be
+    requeued even after the stale timeout has nominally elapsed.
+
+    Teeth: before Fix 2, there was no heartbeat mechanism — only stale markers
+    were distinguished from live ones by the initial claim-time mtime, which was
+    never refreshed. A long job (> timeout_s) would always get requeued.
+    This test verifies that heartbeat() refreshes the mtime so requeue_stale
+    does NOT fire for an actively-running job.
+    """
+    import os
+    import time
+
+    q = JobQueue(tmp_results_dir)
+    q.enqueue("live_job", _bad_cfg())
+    q.claim()  # moves live_job -> running/
+    running = tmp_results_dir / "_queue" / "running" / "live_job.json"
+    assert running.exists()
+
+    # Age the marker to look stale (beyond the timeout window)
+    ancient = time.time() - 10_000
+    os.utime(running, (ancient, ancient))
+
+    # Heartbeat refreshes the mtime to "now"
+    q.heartbeat("live_job")
+
+    # requeue_stale with a 1-second window: the heartbeated marker is fresh → NOT requeued
+    n = q.requeue_stale(timeout_s=1.0)
+    assert n == 0, (
+        f"requeued {n} jobs; expected 0 — heartbeated running marker must not be requeued"
+    )
+    assert running.exists(), "running marker must still exist after heartbeat + requeue_stale"
+    assert not (tmp_results_dir / "_queue" / "pending" / "live_job.json").exists()
+
+
+def test_stale_running_marker_without_heartbeat_is_requeued(tmp_results_dir: Path):
+    """A running marker that is NOT heartbeated (mtime left stale) IS requeued.
+
+    Paired with the heartbeat test above: confirms the stale path still works
+    so we haven't broken recovery of genuinely crashed workers.
+    """
+    import os
+    import time
+
+    q = JobQueue(tmp_results_dir)
+    q.enqueue("stale_job", _bad_cfg())
+    q.claim()  # moves stale_job -> running/
+    running = tmp_results_dir / "_queue" / "running" / "stale_job.json"
+
+    # Age the marker past the timeout — no heartbeat
+    ancient = time.time() - 10_000
+    os.utime(running, (ancient, ancient))
+
+    n = q.requeue_stale(timeout_s=1.0)
+    assert n == 1, f"expected 1 requeue; got {n}"
+    assert not running.exists()
+    assert (tmp_results_dir / "_queue" / "pending" / "stale_job.json").exists()

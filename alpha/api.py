@@ -127,12 +127,33 @@ def results(filter: dict | None = None) -> list[dict]:
                 col = k[4:]
                 if col in df.columns:
                     df = df[df[col] >= v]
+                else:
+                    logger.warning(
+                        "results filter %r references column %r which is absent from all rows; "
+                        "filter has no effect",
+                        k,
+                        col,
+                    )
             elif k.startswith("max_"):
                 col = k[4:]
                 if col in df.columns:
                     df = df[df[col] <= v]
+                else:
+                    logger.warning(
+                        "results filter %r references column %r which is absent from all rows; "
+                        "filter has no effect",
+                        k,
+                        col,
+                    )
             elif k in df.columns:
                 df = df[df[k] == v]
+            else:
+                logger.warning(
+                    "results filter %r references column %r which is absent from all rows; "
+                    "filter has no effect",
+                    k,
+                    k,
+                )
 
     records = df.to_dict("records")
     return [_clean_row(row) for row in records]
@@ -156,27 +177,32 @@ def evaluate(experiment_id: str) -> dict:
     # --- max absolute correlation to any promoted library alpha (best-effort) ---
     max_corr: float = 0.0
     try:
-        from alpha.signal.correlation import compute_signal_correlation
+        import pandas as pd
 
         lib = store.library()
         lib_ids = [r["id"] for r in lib if r["id"] != experiment_id]
         if lib_ids:
             target_series = store.get_ic_series(experiment_id)
             if len(target_series) > 0:
-                import pandas as pd
-                signal_map = {experiment_id: target_series}
+                # Correlate ic Series directly: align each library member's ic_series
+                # with the target on their common timestamps (Spearman), take max abs.
+                corrs: list[float] = []
                 for lid in lib_ids:
-                    s = store.get_ic_series(lid)
-                    if len(s) > 0:
-                        signal_map[lid] = s
-                if len(signal_map) > 1:
-                    corr = compute_signal_correlation(signal_map)
-                    if experiment_id in corr.index:
-                        row = corr.loc[experiment_id].drop(
-                            labels=[experiment_id], errors="ignore"
-                        )
-                        if len(row) > 0:
-                            max_corr = float(row.abs().max())
+                    member_series = store.get_ic_series(lid)
+                    if len(member_series) == 0:
+                        continue
+                    # Align on common timestamps to avoid index-mismatch NaNs.
+                    combined = pd.concat(
+                        [target_series.rename("target"), member_series.rename("member")],
+                        axis=1,
+                    ).dropna()
+                    if len(combined) < 2:
+                        continue
+                    rho = combined["target"].corr(combined["member"], method="spearman")
+                    if pd.notna(rho):
+                        corrs.append(abs(float(rho)))
+                if corrs:
+                    max_corr = max(corrs)
     except Exception as exc:
         # Best-effort per contract, but make the degradation observable: a silent
         # 0.0 here would let a genuinely-redundant alpha slip through the

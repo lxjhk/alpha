@@ -313,3 +313,68 @@ def test_rank_all_rows_nan():
     })
     ranked = rank(df, by="ic_ir_oos")
     assert ranked.empty
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Fix 3: rank() must use ic_nobs_oos / ic_nobs_full (not the bare n_obs column
+# that the runner never writes). Tests that the right column is consumed.
+# ──────────────────────────────────────────────────────────────────────────────
+
+def test_rank_uses_ic_nobs_oos_for_deflated_sharpe():
+    """rank() must consume ic_nobs_oos when present (not the bare n_obs column).
+
+    Teeth: with the old hardcoded n_obs=5000 fallback (which always fired because
+    the runner writes ic_nobs_oos, never n_obs), two rows with identical sharpe_oos
+    but very different ic_nobs_oos would produce the same deflated_sharpe. With the
+    fix, the row with more observations gets a higher deflated_sharpe.
+
+    We verify this by checking that deflated_sharpe differs between a row with
+    ic_nobs_oos=50 (few obs, heavy haircut) and one with ic_nobs_oos=5000 (many obs,
+    mild haircut) — both have the same sharpe_oos=1.5 and n_trials=1.
+    """
+    from alpha.eval.significance import deflated_sharpe as ds_fn
+
+    df = pd.DataFrame({
+        "id": ["few_obs", "many_obs"],
+        "ic_ir_oos": [2.0, 2.0],
+        "ic_tstat_oos": [4.0, 4.0],
+        "ic_ir_is": [2.0, 2.0],
+        "sharpe_oos": [1.5, 1.5],
+        "ic_nobs_oos": [50, 5000],   # runner-written column; old code ignored this
+    })
+    ranked = rank(df, by="ic_ir_oos", min_t=2.0, n_trials=1)
+    assert "deflated_sharpe" in ranked.columns
+    # Both rows survive (positive deflated_sharpe expected at n_obs≥50, sharpe=1.5, n_trials=1)
+    assert len(ranked) == 2
+
+    few = ranked.loc[ranked["id"] == "few_obs", "deflated_sharpe"].iloc[0]
+    many = ranked.loc[ranked["id"] == "many_obs", "deflated_sharpe"].iloc[0]
+    # More observations → less uncertainty → smaller Bailey/LdP haircut → HIGHER deflated_sharpe.
+    assert many > few, (
+        f"deflated_sharpe with many obs ({many:.4f}) must exceed few obs ({few:.4f}); "
+        "if they are equal, ic_nobs_oos is not being consumed (old n_obs=5000 hardcode)"
+    )
+
+
+def test_rank_falls_back_to_ic_nobs_full_when_oos_absent():
+    """rank() must fall back to ic_nobs_full when ic_nobs_oos is absent."""
+    df = pd.DataFrame({
+        "id": ["a"],
+        "ic_ir_oos": [2.0],
+        "ic_tstat_oos": [4.0],
+        "ic_ir_is": [2.0],
+        "sharpe_oos": [1.5],
+        "ic_nobs_full": [200],  # no ic_nobs_oos; fall back to this
+    })
+    ranked = rank(df, by="ic_ir_oos", min_t=2.0, n_trials=1)
+    assert "deflated_sharpe" in ranked.columns
+    assert len(ranked) == 1
+    # Verify: deflated_sharpe at n_obs=200 should differ from n_obs=5000 default
+    from alpha.eval.significance import deflated_sharpe as ds_fn
+    expected_200 = ds_fn(1.5, n_trials=1, n_obs=200)
+    expected_5000 = ds_fn(1.5, n_trials=1, n_obs=5000)
+    got = float(ranked["deflated_sharpe"].iloc[0])
+    assert abs(got - expected_200) < 1e-9, (
+        f"Expected deflated_sharpe={expected_200:.6f} (n_obs=200 via ic_nobs_full), "
+        f"got {got:.6f} (would be {expected_5000:.6f} if still using n_obs=5000 default)"
+    )

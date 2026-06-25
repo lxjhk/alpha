@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import multiprocessing as mp
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -38,7 +39,27 @@ _DRAIN_JOIN_TIMEOUT_S = 1800.0
 # In-process helper — claim one job, run it, mark complete.
 # ---------------------------------------------------------------------------
 
-def _drain_once(queue: JobQueue, runner: ExperimentRunner) -> bool:
+def _heartbeat_thread(
+    queue: JobQueue,
+    experiment_id: str,
+    stop_event: threading.Event,
+    interval_s: float = 60.0,
+) -> None:
+    """Background thread: touch the running marker every *interval_s* seconds.
+
+    Keeps the mtime fresh so requeue_stale() does not mistake a legitimately
+    long-running backtest (scale target: large universe × multi-year 1-min)
+    for a crashed worker.  Stops when stop_event is set.
+    """
+    while not stop_event.wait(interval_s):
+        queue.heartbeat(experiment_id)
+
+
+def _drain_once(
+    queue: JobQueue,
+    runner: ExperimentRunner,
+    heartbeat_interval_s: float = 60.0,
+) -> bool:
     """Claim one job, run it, complete it. Return True if a job was processed.
 
     Crash safety (contract §4.3): ExperimentRunner.run RE-RAISES on failure
@@ -46,17 +67,30 @@ def _drain_once(queue: JobQueue, runner: ExperimentRunner) -> bool:
     single bad config does NOT kill the worker process / drain loop. The running
     marker is still removed (a deterministic failure must not be requeued
     forever); the failure is recorded in meta.json and logged.
+
+    Heartbeat (contract §4.6): a daemon thread touches the running marker's mtime
+    each heartbeat_interval_s while the job executes, so requeue_stale() only
+    fires for genuinely dead workers (no heartbeat within timeout_s).
     """
     claimed = queue.claim()
     if claimed is None:
         return False
     eid, config = claimed
+    stop_event = threading.Event()
+    hb = threading.Thread(
+        target=_heartbeat_thread,
+        args=(queue, eid, stop_event, heartbeat_interval_s),
+        daemon=True,
+    )
+    hb.start()
     try:
         runner.run(config, experiment_id=eid)
     except Exception:
         # The runner already stamped meta status="failed". Log and continue.
         logger.exception("experiment %s failed", eid)
     finally:
+        stop_event.set()
+        hb.join(timeout=2.0)
         # Remove the running marker either way — do NOT requeue a deterministic
         # failure; requeue_stale only recovers HARD crashes (no meta=failed).
         queue.complete(eid)

@@ -67,6 +67,19 @@ class JobQueue:
         except FileNotFoundError:
             pass  # already removed; idempotent
 
+    def heartbeat(self, experiment_id: str) -> None:
+        """Touch a running marker's mtime so requeue_stale does not treat it as stale.
+
+        Called periodically while a job is actively executing so that long-running
+        backtests (scale target: large universe × multi-year 1-min) are not
+        incorrectly requeued by a sibling worker's daemon idle cycle.
+        """
+        marker = self.running / f"{experiment_id}.json"
+        try:
+            os.utime(marker, None)  # set mtime to now
+        except FileNotFoundError:
+            pass  # job already completed/removed; silently ignore
+
     def requeue_stale(self, timeout_s: float = 1800) -> int:
         """Move stale running jobs back to pending for retry.
 

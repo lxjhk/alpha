@@ -79,7 +79,8 @@ def rank(
     ----------
     results:
         DataFrame with one row per experiment.  Expected columns include:
-        ``id``, ``ic_ir_oos``, ``ic_ir_is``, ``ic_tstat_oos``, ``sharpe_oos``, ``n_obs``.
+        ``id``, ``ic_ir_oos``, ``ic_ir_is``, ``ic_tstat_oos``, ``sharpe_oos``,
+        ``ic_nobs_oos`` (preferred) or ``ic_nobs_full`` (fallback) for observation counts.
         Missing/NaN metric rows are handled gracefully (dropped where required).
     by:
         Column name to rank by (descending).  Default ``"ic_ir_oos"``.
@@ -126,7 +127,18 @@ def rank(
 
     # ── 3. Deflated Sharpe (multiple-testing haircut) ──────────────────────────
     if "sharpe_oos" in df.columns:
-        n_obs_series = df["n_obs"] if "n_obs" in df.columns else pd.Series(5000, index=df.index)
+        # Prefer ic_nobs_oos (the column the runner actually writes), fall back to
+        # ic_nobs_full, then to a documented default of 5000. The bare "n_obs" column
+        # is never written by the runner so the old fallback always fired; prefer the
+        # real columns so deflated_sharpe uses the actual observation count.
+        if "ic_nobs_oos" in df.columns:
+            n_obs_series = df["ic_nobs_oos"]
+        elif "ic_nobs_full" in df.columns:
+            n_obs_series = df["ic_nobs_full"]
+        elif "n_obs" in df.columns:
+            n_obs_series = df["n_obs"]
+        else:
+            n_obs_series = pd.Series(5000, index=df.index)
         effective_trials = n_trials if n_trials is not None else 1
         df["deflated_sharpe"] = [
             deflated_sharpe(
