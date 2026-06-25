@@ -43,3 +43,8 @@ include = ["alpha*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+filterwarnings = [
+    # Upstream Dash DataTable deprecation (recommends dash-ag-grid) — not migrating yet
+    # Message starts with \n so use (?s) dotall flag to match across lines.
+    "ignore:(?s).*dash_table.DataTable will be removed.*:DeprecationWarning",
+]

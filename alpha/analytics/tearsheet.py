@@ -32,8 +32,14 @@ def build_tearsheet(
     components: list = []
 
     # --- Metrics summary table -------------------------------------------
+    def _fmt(v):
+        try:
+            return round(float(v), 6)
+        except (TypeError, ValueError):
+            return v
+
     rows = [
-        {"metric": k, "value": round(float(v), 6)}
+        {"metric": k, "value": _fmt(v)}
         for k, v in sorted(metrics.items())
     ]
     components.append(
