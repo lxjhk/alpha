@@ -66,10 +66,13 @@ class LocalExecutor(Executor):
         Number of worker processes.  ``None`` (default) resolves to
         ``max(1, os.cpu_count() - 1)``.  Pass ``1`` to run in a single
         worker process (useful for debugging, though still spawns a child).
+        A value ``< 1`` raises ``ValueError`` at construction.
     """
 
     def __init__(self, n_workers: int | None = None) -> None:
         if n_workers is not None:
+            if n_workers < 1:
+                raise ValueError(f"n_workers must be >= 1, got {n_workers}")
             self.n_workers = n_workers
         else:
             self.n_workers = max((os.cpu_count() or 2) - 1, 1)
