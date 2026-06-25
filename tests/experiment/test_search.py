@@ -87,8 +87,13 @@ def test_generate_reproducible_random_method():
             "strategy": {"class": "FactorStrategy", "params": {"expr": "returns(close,5)"}},
         },
         "method": "random",
-        "n_samples": 4,
-        "params": {"strategy.params.expr": ["returns(close,5)", "returns(close,10)", "returns(close,20)"]},
+        # 12 draws over 5 choices → seeds 7 vs 99 reliably diverge (verified), so the
+        # different-seed inequality below is a genuine assertion, not a vacuous one.
+        "n_samples": 12,
+        "params": {"strategy.params.expr": [
+            "returns(close,5)", "returns(close,10)", "returns(close,20)",
+            "returns(close,40)", "returns(close,60)",
+        ]},
     }
     cfgs_1a = generate(space, seed=7)
     cfgs_1b = generate(space, seed=7)
@@ -99,9 +104,7 @@ def test_generate_reproducible_random_method():
     params_2 = [c.strategy.params["expr"] for c in cfgs_2]
 
     assert params_1a == params_1b, "same seed must produce same sequence"
-    # Different seeds almost certainly produce different sequences (4 draws from 3 choices)
-    # — this is probabilistic but reliable in practice.
-    assert params_1a != params_2 or True  # don't fail if by chance equal
+    assert params_1a != params_2, "different seed must produce a different sequence"
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -117,14 +120,17 @@ def test_rank_orders_by_oos_metric_and_applies_t_threshold():
 
 
 def test_rank_bonferroni_raises_threshold():
-    """With large n_trials the Bonferroni bar rises and more rows are dropped."""
+    """With large n_trials the Bonferroni bar rises and strictly fewer rows survive."""
     df = _base_df()
-    # Use n_trials=1000 → Bonferroni threshold >> 2.0; both b and c should fail
-    ranked_strict = rank(df, by="ic_ir_oos", min_t=2.0, n_trials=1000)
+    # loose:  n_trials=3  → t-threshold ≈ 2.39 → a(4.0), c(3.0) survive (2)
+    # strict: n_trials=30 → t-threshold ≈ 3.14 → c(3.0) now fails, only a(4.0) survives (1)
+    ranked_strict = rank(df, by="ic_ir_oos", min_t=2.0, n_trials=30)
     ranked_loose = rank(df, by="ic_ir_oos", min_t=2.0, n_trials=3)
-    assert len(ranked_strict) <= len(ranked_loose), (
-        "stricter Bonferroni should survive ≤ as many rows"
+    assert len(ranked_strict) < len(ranked_loose), (
+        "stricter Bonferroni must survive strictly fewer rows"
     )
+    assert list(ranked_strict["id"]) == ["a"]
+    assert list(ranked_loose["id"]) == ["a", "c"]
 
 
 def test_rank_no_n_trials_skips_bonferroni():
@@ -133,6 +139,30 @@ def test_rank_no_n_trials_skips_bonferroni():
     ranked = rank(df, by="ic_ir_oos", min_t=2.0, n_trials=None)
     # b still dropped (t=0.5); a and c survive since no Bonferroni escalation
     assert list(ranked["id"]) == ["a", "c"]
+
+
+def test_rank_drops_nonpositive_deflated_sharpe():
+    """A row passing the t-floor but with deflated_sharpe <= 0 is DROPPED.
+
+    Teeth: the dropped row ('haircut') has a *passing* t-stat (4.0) and a healthy
+    IS/OOS ratio — it survives the significance t-floor AND the overfit filter.
+    Its only defect is a strongly negative sharpe_oos, which drives deflated_sharpe
+    to exactly 0.0 (the Bailey/LdP probabilistic Sharpe collapses). So if the
+    deflated <= 0 drop were absent, this row would survive — proving the deflated
+    filter is the only thing removing it.
+    """
+    df = pd.DataFrame({
+        "id": ["solid", "haircut"],
+        "ic_ir_oos": [2.5, 2.4],
+        "ic_tstat_oos": [4.0, 4.0],    # both pass the t-floor
+        "ic_ir_is": [2.5, 2.4],        # both pass the overfit filter (oos == is)
+        "sharpe_oos": [2.0, -3.0],     # haircut: deeply negative → deflated_sharpe == 0
+        "n_obs": [5000, 5000],
+    })
+    ranked = rank(df, by="ic_ir_oos", min_t=2.0, n_trials=2)
+    assert list(ranked["id"]) == ["solid"]
+    # The survivor has a strictly positive deflated Sharpe.
+    assert (ranked["deflated_sharpe"] > 0).all()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -207,6 +237,33 @@ def test_rank_keeps_low_corr_candidate():
     ranked = rank(df, by="ic_ir_oos", min_t=2.0, n_trials=3, signal_corr=corr, max_corr=0.5)
     # b dropped (corr 0.95 with a); c kept (low corr with both)
     assert list(ranked["id"]) == ["a", "c"]
+
+
+def test_rank_dedup_keeps_id_absent_from_corr_matrix():
+    """An id NOT in signal_corr has no measurable correlation → treated independent, kept.
+
+    'unmeasured' is absent from the corr matrix entirely, so it survives dedup even
+    though it ranks below 'a'.  'b' IS in the matrix with |corr|=0.9 > 0.5 to the
+    kept 'a' → dropped.  This proves the missing-id branch passes through (independent)
+    while the present-and-correlated branch still de-dupes.
+    """
+    df = pd.DataFrame({
+        "id": ["a", "b", "unmeasured"],
+        "ic_ir_oos": [3.0, 2.9, 2.8],
+        "ic_tstat_oos": [4.0, 4.0, 4.0],
+        "ic_ir_is": [3.0, 2.9, 2.8],
+        "sharpe_oos": [2.0, 1.9, 1.8],
+        "n_obs": [5000, 5000, 5000],
+    })
+    # corr matrix only covers a and b; 'unmeasured' is deliberately absent.
+    corr = pd.DataFrame(
+        [[1.0, 0.9], [0.9, 1.0]],
+        index=["a", "b"],
+        columns=["a", "b"],
+    )
+    ranked = rank(df, by="ic_ir_oos", min_t=2.0, n_trials=3, signal_corr=corr, max_corr=0.5)
+    # b dropped (|corr|=0.9 with kept a); 'unmeasured' kept (no corr data → independent)
+    assert list(ranked["id"]) == ["a", "unmeasured"]
 
 
 # ──────────────────────────────────────────────────────────────────────────────

@@ -64,11 +64,16 @@ def rank(
     2. Significance gate: keep rows where ``ic_tstat_oos`` ≥ effective t-threshold.
        Threshold = max(min_t, bonferroni_t_threshold(n_trials)) when n_trials is given,
        else min_t.
-    3. Compute ``deflated_sharpe`` from ``sharpe_oos`` (added as a new column).
+    3. Compute ``deflated_sharpe`` from ``sharpe_oos`` (added as a new column) and
+       drop rows where ``deflated_sharpe <= 0`` — the multiple-testing haircut: an
+       alpha that passed the raw t-floor but whose probabilistic Sharpe collapses to
+       zero once n_trials selection bias is accounted for does NOT survive.
     4. Overfit drop: remove rows where ``ic_ir_oos < 0.5 * ic_ir_is`` (OOS < half of IS).
     5. Sort descending by ``by`` metric.
     6. Correlation de-dup: greedily keep the top-ranked survivor; for each subsequent
        candidate, drop it if |corr| to any already-kept survivor exceeds ``max_corr``.
+       An id absent from ``signal_corr`` (no measurable correlation) is treated as
+       independent and kept.
 
     Parameters
     ----------
@@ -94,7 +99,7 @@ def rank(
     -------
     pd.DataFrame
         Surviving rows, sorted best-first, with ``deflated_sharpe`` column added
-        (when ``sharpe_oos`` is present).
+        (when ``sharpe_oos`` is present).  All survivors have ``deflated_sharpe > 0``.
     """
     if results.empty:
         return results.copy()
@@ -131,6 +136,12 @@ def rank(
             )
             for s, n in zip(df["sharpe_oos"], n_obs_series)
         ]
+        # Multiple-testing haircut (contract §4.5): drop alphas whose deflated Sharpe
+        # has collapsed to <= 0 — their statistical case has evaporated once the
+        # selection bias of n_trials is accounted for, even if the raw t-stat passed.
+        df = df[df["deflated_sharpe"] > 0]
+        if df.empty:
+            return df.reset_index(drop=True)
 
     # ── 4. Overfit drop: ic_ir_oos < 0.5 * ic_ir_is ──────────────────────────
     if "ic_ir_oos" in df.columns and "ic_ir_is" in df.columns:
