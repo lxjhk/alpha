@@ -20,7 +20,7 @@ from alpha.data.forward_returns import ForwardReturnStore
 from alpha.experiment.config import ExperimentConfig
 from alpha.experiment.runner import ExperimentRunner
 from alpha.service.jobqueue import JobQueue
-from alpha.service.worker import _drain_once, run_worker
+from alpha.service.worker import _drain_once, _worker_loop, run_worker
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +118,79 @@ def test_drain_once_returns_false_when_empty(tmp_results_dir: Path):
     q = JobQueue(tmp_results_dir)
     runner = ExperimentRunner(_FakeFeed({}, {}), tmp_results_dir)
     assert _drain_once(q, runner) is False
+
+
+def _bad_cfg() -> ExperimentConfig:
+    """A config whose empty universe makes the runner raise RuntimeError."""
+    return ExperimentConfig.model_validate({
+        "experiment": {"name": "bad", "universe": [],
+                       "start_date": date(2024, 1, 2), "end_date": date(2024, 1, 3)},
+        "strategy": {"class": "FactorStrategy", "params": {"expr": "returns(close,1)"}},
+        "eval": {"ic_mode": "cross_sectional", "horizons": [1]},
+    })
+
+
+def test_drain_once_failing_job_does_not_propagate(tmp_results_dir: Path):
+    """A failing experiment must NOT kill the worker: _drain_once swallows the
+    re-raised runner exception, stamps the marker complete, and returns True."""
+    q = JobQueue(tmp_results_dir)
+    q.enqueue("badjob", _bad_cfg())
+    runner = ExperimentRunner(_FakeFeed({}, {}), tmp_results_dir)
+
+    # Must NOT raise even though the runner re-raises on failure.
+    claimed = _drain_once(q, runner)
+    assert claimed is True
+    meta = json.loads((tmp_results_dir / "badjob" / "meta.json").read_text())
+    assert meta["status"] == "failed"
+    # running marker still removed so the job is not reprocessed forever
+    assert not (tmp_results_dir / "_queue" / "running" / "badjob.json").exists()
+
+
+def test_drain_failure_isolation_one_bad_others_complete(tmp_results_dir: Path, tmp_path: Path):
+    """run drain over a mix: the bad config fails, the good ones complete, and
+    the worker (drain loop) does not die — drain returns normally."""
+    db = tmp_path / "data.duckdb"
+    symbols = _seed_data_db(db)
+    q = JobQueue(tmp_results_dir)
+    q.enqueue("bad0", _bad_cfg())
+    q.enqueue("good0", _cfg(symbols))
+    q.enqueue("good1", _cfg(symbols))
+
+    # drain=True must return even though bad0 fails.
+    run_worker(tmp_results_dir, db, n_workers=1, poll_interval=0.05, drain=True)
+
+    bad_meta = json.loads((tmp_results_dir / "bad0" / "meta.json").read_text())
+    assert bad_meta["status"] == "failed"
+    for eid in ("good0", "good1"):
+        meta = json.loads((tmp_results_dir / eid / "meta.json").read_text())
+        assert meta["status"] == "completed"
+    assert not list((tmp_results_dir / "_queue" / "running").glob("*.json"))
+
+
+def test_daemon_idle_cycle_requeues_stale_jobs(tmp_results_dir: Path, tmp_path: Path):
+    """In daemon mode (drain=False), the idle branch must call requeue_stale()
+    so a hard-crashed child's running/ marker is recovered. We age a running
+    marker, then run one daemon idle cycle in-process and assert it requeues."""
+    import os
+    import time
+
+    db = tmp_path / "data.duckdb"
+    q = JobQueue(tmp_results_dir)
+    # Simulate a crashed worker: a job sitting in running/ with no live process.
+    q.enqueue("stale", _bad_cfg())
+    q.claim()  # moves stale -> running/
+    running = tmp_results_dir / "_queue" / "running" / "stale.json"
+    old = time.time() - 10_000
+    os.utime(running, (old, old))
+
+    # One daemon idle cycle: claim()==None -> requeue_stale (timeout small) -> sleep.
+    # max_idle_cycles=1 makes the otherwise-forever daemon loop terminate for the test.
+    _worker_loop(str(tmp_results_dir), str(db), poll_interval=0.0, drain=False,
+                 max_idle_cycles=1, stale_timeout_s=1800.0)
+
+    # The stale running marker must have been moved back to pending for retry.
+    assert (tmp_results_dir / "_queue" / "pending" / "stale.json").exists()
+    assert not running.exists()
 
 
 # ---------------------------------------------------------------------------
