@@ -1,0 +1,22 @@
+experiment:
+  name: example_reversal_5m
+  universe: [AAPL, MSFT, NVDA, AMD, INTC]
+  start_date: 2024-01-02
+  end_date: 2024-01-31
+  oos_split_date: 2024-01-20
+  seed: 42
+strategy:
+  class: FactorStrategy
+  params:
+    expr: "ts_zscore(-returns(close,5),60)"
+eval:
+  ic_mode: auto
+  horizons: [1, 5, 10]
+portfolio:
+  initial_capital: 1000000
+  position_sizing: signal_proportional
+  max_positions: 5
+  rebalance_freq: on_signal
+costs:
+  commission_bps: 0.0
+  slippage_bps: 0.0
