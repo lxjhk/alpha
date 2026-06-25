@@ -9,8 +9,9 @@ Retry: 5xx + transport errors + 429 (rate-limit) retry up to _MAX_RETRIES.
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import date
-from urllib.parse import urlsplit, urlencode, parse_qs, urljoin
+from urllib.parse import urlsplit
 
 import httpx
 import pandas as pd
@@ -46,6 +47,25 @@ class MassiveAPIClient:
         # Derive host (scheme + netloc) from base_url, ignoring any path suffix.
         parsed = urlsplit(self.base_url)
         self._host = f"{parsed.scheme}://{parsed.netloc}"
+
+    def _redact(self, text: str) -> str:
+        """Scrub the apiKey from any error/log text.
+
+        Because auth is a query param, httpx error messages embed the full
+        request URL including ``?apiKey=<real key>``. This must never reach a
+        raised exception, log line, or persisted artifact (e.g. the
+        ``error`` field in results/<id>/meta.json). Two passes:
+          1. Replace any ``apiKey=<value>`` query value with ``apiKey=***``.
+          2. Replace the literal api_key substring (in case it appears
+             outside a query-param context).
+        """
+        # 1. Query-param form: apiKey=<anything not & or whitespace>
+        redacted = re.sub(r"(apiKey=)[^&\s]+", r"\1***", text)
+        # 2. Bare literal key anywhere else (only if non-empty to avoid
+        #    replacing the empty string everywhere).
+        if self.api_key:
+            redacted = redacted.replace(self.api_key, "***")
+        return redacted
 
     def _bars_url(self, symbol: str, start: date, end: date, freq: str) -> str:
         mult, timespan = _FREQ_MAP.get(freq, (1, "minute"))
@@ -138,20 +158,31 @@ class MassiveAPIClient:
                     return self._parse_response(all_rows)
 
                 except (httpx.HTTPStatusError, httpx.TransportError) as exc:
-                    # Non-retryable 4xx (not 429): raise immediately
+                    # Non-retryable 4xx (not 429): raise immediately, but
+                    # REDACT the message — httpx embeds the full request URL
+                    # (incl. ?apiKey=<key>) in its str(), so a bare `raise`
+                    # would leak the credential into exception text / artifacts.
                     if (
                         isinstance(exc, httpx.HTTPStatusError)
                         and exc.response.status_code not in _RETRYABLE_STATUS
                         and 400 <= exc.response.status_code < 500
                     ):
-                        raise
+                        raise httpx.HTTPStatusError(
+                            self._redact(str(exc)),
+                            request=exc.request,
+                            response=exc.response,
+                        ) from None
 
                     last_exc = exc
                     if attempt == _MAX_RETRIES - 1:
                         break
                     await asyncio.sleep(_BACKOFF_BASE * (2**attempt))
 
-            raise RuntimeError(f"get_bars failed for {symbol}: {last_exc}")
+            # Redact last_exc — for HTTPStatusError its str() carries the
+            # apiKey-bearing URL; never persist the raw key.
+            raise RuntimeError(
+                f"get_bars failed for {symbol}: {self._redact(str(last_exc))}"
+            )
 
     async def get_bars_batch(
         self, symbols: list[str], start: date, end: date, freq: str = "1m"

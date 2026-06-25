@@ -316,3 +316,61 @@ async def test_bars_url_uses_v2_aggs_not_v3_path():
 
     assert "/v2/aggs/ticker/TSLA" in captured["url"]
     assert "/v3" not in captured["url"].split("?")[0]
+
+
+# ---------------------------------------------------------------------------
+# Credential safety: apiKey must NEVER appear in raised exception messages
+# ---------------------------------------------------------------------------
+
+_SECRET = "super_secret_api_key_abc123"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_4xx_error_message_redacts_api_key():
+    """A 401 (whose httpx error embeds the apiKey-bearing URL) must raise an
+    exception whose str() does NOT contain the real key."""
+    respx.get(url__regex=rf".*{_aggs_url('AAPL')}.*").mock(
+        return_value=httpx.Response(401, json={"status": "ERROR", "error": "bad key"})
+    )
+    client = MassiveAPIClient(api_key=_SECRET)
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        await client.get_bars("AAPL", date(2024, 1, 2), date(2024, 1, 2))
+
+    msg = str(exc_info.value)
+    # The real key must be scrubbed; the redaction marker must be present.
+    assert _SECRET not in msg
+    assert "apiKey=***" in msg
+    # Sanity: the underlying URL did carry the key (so this test is meaningful).
+    assert _SECRET in str(exc_info.value.request.url)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_persistent_failure_runtimeerror_redacts_api_key():
+    """After exhausting retries, the RuntimeError message must not leak the key."""
+    respx.get(url__regex=rf".*{_aggs_url('AAPL')}.*").mock(
+        return_value=httpx.Response(503)
+    )
+    client = MassiveAPIClient(api_key=_SECRET)
+    with pytest.raises(RuntimeError) as exc_info:
+        await client.get_bars("AAPL", date(2024, 1, 2), date(2024, 1, 2))
+
+    msg = str(exc_info.value)
+    assert _SECRET not in msg
+    assert "get_bars failed for AAPL" in msg
+
+
+def test_redact_helper_scrubs_query_and_literal():
+    """_redact scrubs both the apiKey=<value> query form and the bare literal."""
+    client = MassiveAPIClient(api_key=_SECRET)
+    text = (
+        f"GET https://api.massive.com/v2/aggs/ticker/AAPL/range/1/minute/"
+        f"2024-01-02/2024-01-02?apiKey={_SECRET}&adjusted=true raised; "
+        f"key was {_SECRET}"
+    )
+    out = client._redact(text)
+    assert _SECRET not in out
+    assert "apiKey=***" in out
+    # The bare literal occurrence is also scrubbed.
+    assert out.endswith("key was ***")
