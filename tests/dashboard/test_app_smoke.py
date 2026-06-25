@@ -18,7 +18,12 @@ import pytest
 import dash
 
 
-def _seed_fake_experiment(results_dir: Path, eid: str, sweep_id: str | None = None) -> None:
+def _seed_fake_experiment(
+    results_dir: Path,
+    eid: str,
+    sweep_id: str | None = None,
+    with_decay: bool = True,
+) -> None:
     """Write minimal artifacts for one experiment into results_dir/eid/."""
     d = results_dir / eid
     d.mkdir(parents=True, exist_ok=True)
@@ -50,6 +55,14 @@ def _seed_fake_experiment(results_dir: Path, eid: str, sweep_id: str | None = No
         "deflated_sharpe": 0.9,
         "ic_mode_used": "cross_sectional",
     }
+    if with_decay:
+        # Per-horizon IC the runner stamps as ic_decay_h<H> scalars.
+        metrics.update({
+            "ic_decay_h1": 0.06,
+            "ic_decay_h5": 0.04,
+            "ic_decay_h10": 0.02,
+            "ic_decay_h20": 0.01,
+        })
     (d / "metrics.json").write_text(json.dumps(metrics))
     # equity.parquet
     pd.DataFrame({
@@ -73,10 +86,16 @@ def _seed_fake_experiment(results_dir: Path, eid: str, sweep_id: str | None = No
 
 @pytest.fixture(scope="module")
 def tmp_results(tmp_path_factory):
-    """Seed a tmp ResultStore with 2 fake experiments (one with a sweep_id)."""
+    """Seed a tmp ResultStore with fake experiments (some with a sweep_id).
+
+    - exp-aaa111: has ic_decay_h* keys -> exercises the IC-decay bar chart path.
+    - exp-bbb222: also in the sweep -> exercises the best-N ranked table.
+    - exp-nodecay: no ic_decay_h* keys -> exercises the graceful "no data" path.
+    """
     rdir = tmp_path_factory.mktemp("results")
-    _seed_fake_experiment(rdir, "exp-aaa111", sweep_id="sweep-xyz")
-    _seed_fake_experiment(rdir, "exp-bbb222", sweep_id="sweep-xyz")
+    _seed_fake_experiment(rdir, "exp-aaa111", sweep_id="sweep-xyz", with_decay=True)
+    _seed_fake_experiment(rdir, "exp-bbb222", sweep_id="sweep-xyz", with_decay=True)
+    _seed_fake_experiment(rdir, "exp-nodecay", sweep_id=None, with_decay=False)
     return rdir
 
 
@@ -139,6 +158,41 @@ def test_signal_layout_no_eid(app):
     assert isinstance(result, Component)
 
 
+def _component_ids(tree) -> set[str]:
+    """Recursively collect all component `id`s present in a Dash component tree."""
+    ids: set[str] = set()
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        cid = getattr(node, "id", None)
+        if isinstance(cid, str):
+            ids.add(cid)
+        children = getattr(node, "children", None)
+        if children is None:
+            continue
+        if isinstance(children, (list, tuple)):
+            stack.extend(children)
+        else:
+            stack.append(children)
+    return ids
+
+
+def test_signal_layout_has_ic_decay_chart(app, tmp_results):
+    """Signal page builds the IC-decay bar chart when ic_decay_h* keys exist."""
+    from alpha.dashboard.pages.signal import layout
+    result = layout(eid="exp-aaa111")  # seeded with ic_decay_h* keys
+    ids = _component_ids(result)
+    assert "signal-ic-decay" in ids, f"IC-decay chart missing; ids={ids}"
+
+
+def test_signal_layout_no_ic_decay_data(app, tmp_results):
+    """Signal page shows graceful note when no ic_decay_h* keys exist."""
+    from alpha.dashboard.pages.signal import layout
+    result = layout(eid="exp-nodecay")  # seeded WITHOUT decay keys
+    ids = _component_ids(result)
+    assert "signal-ic-decay-none" in ids, f"IC-decay 'no data' note missing; ids={ids}"
+
+
 def test_drilldown_layout_returns_component(app, tmp_results):
     """Drilldown page layout(eid=...) returns a Dash component tree."""
     from alpha.dashboard.pages.drilldown import layout
@@ -161,6 +215,36 @@ def test_sweep_layout_returns_component(app, tmp_results):
     from dash.development.base_component import Component
     result = layout(sweep_id="sweep-xyz")
     assert isinstance(result, Component)
+
+
+def test_sweep_layout_has_best_n_table(app, tmp_results):
+    """Sweep page builds the best-N-by-OOS-IR ranked table."""
+    from alpha.dashboard.pages.sweep import layout
+    result = layout(sweep_id="sweep-xyz")
+    ids = _component_ids(result)
+    assert "sweep-best-table" in ids, f"best-N ranked table missing; ids={ids}"
+
+
+def test_sweep_best_n_table_sorted_desc(app, tmp_results):
+    """Best-N table rows are sorted by ic_ir_oos descending."""
+    from alpha.dashboard.pages.sweep import layout
+    result = layout(sweep_id="sweep-xyz")
+    # Locate the DataTable by id and inspect its data.
+    stack = [result]
+    table = None
+    while stack:
+        node = stack.pop()
+        if getattr(node, "id", None) == "sweep-best-table":
+            table = node
+            break
+        children = getattr(node, "children", None)
+        if isinstance(children, (list, tuple)):
+            stack.extend(children)
+        elif children is not None:
+            stack.append(children)
+    assert table is not None
+    irs = [r["ic_ir_oos"] for r in table.data if r.get("ic_ir_oos") is not None]
+    assert irs == sorted(irs, reverse=True), f"best-N not sorted desc: {irs}"
 
 
 def test_sweep_layout_no_sweep_id(app):
