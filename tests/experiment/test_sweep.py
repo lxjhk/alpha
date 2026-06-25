@@ -33,12 +33,29 @@ def test_grid_sweep_cartesian_product():
 
 
 def test_random_sweep_is_seeded_and_reproducible():
+    import random
+
     spec = {"method": "random", "n_samples": 3,
             "params": {"portfolio.max_positions": [5, 10, 20, 50, 100]}}
     a = ParameterSweep(_base(), spec, seed=99).generate_configs()
+    # Pollute/advance the GLOBAL random state between the two same-seed sweeps.
+    # A global-RNG implementation would draw `b` from this polluted state and
+    # diverge from `a`; the local-RNG impl is immune.
+    random.seed(1)
+    [random.random() for _ in range(50)]
     b = ParameterSweep(_base(), spec, seed=99).generate_configs()
     assert [c.portfolio.max_positions for c in a] == [c.portfolio.max_positions for c in b]
     assert len(a) == 3
+
+
+def test_random_sweep_does_not_mutate_global_random_state():
+    import random
+
+    spec = {"method": "random", "n_samples": 4,
+            "params": {"portfolio.max_positions": [5, 10, 20, 50, 100]}}
+    st = random.getstate()
+    ParameterSweep(_base(), spec, seed=7).generate_configs()
+    assert random.getstate() == st  # no global pollution
 
 
 def test_random_sweep_different_seed_differs():
