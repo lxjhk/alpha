@@ -169,9 +169,13 @@ def main() -> None:
     p.add_argument("--n-trials", type=int, default=3)
     args = p.parse_args()
 
-    from alpha.data.universe import load_universe_file
     from pathlib import Path
-    universe = load_universe_file(Path(args.universe_file))
+    # stdlib read keeps run_campaign.py importing ONLY alpha.api + stdlib (orchestrator purity).
+    universe = [
+        s.strip()
+        for s in Path(args.universe_file).read_text().splitlines()
+        if s.strip() and not s.strip().startswith("#")
+    ]
 
     run_round(
         candidates=_default_candidates()[: args.n_trials],

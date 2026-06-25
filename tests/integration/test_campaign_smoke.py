@@ -120,5 +120,33 @@ def test_run_campaign_round(campaign_env, monkeypatch):
     assert summary["submitted"] == 2
     assert summary["completed"] == 2
     assert summary["verdicts_written"] == 2
-    assert summary["promoted"] >= 0
+    assert 0 <= summary["promoted"] <= summary["completed"]
     assert isinstance(summary["suggested_next"], list)
+
+    # Verify the promote path end-to-end: any verdict the orchestrator promoted must
+    # actually land in the library.
+    import alpha.api as api
+    lib_ids = {row["id"] for row in api.library()}
+    promoted_ids = [eid for eid in summary["experiment_ids"]
+                    if (results_dir / eid / "verdict.json").exists()
+                    and json.loads((results_dir / eid / "verdict.json").read_text())["decision"] == "promote"]
+    assert len(promoted_ids) == summary["promoted"]
+    for eid in promoted_ids:
+        assert eid in lib_ids, (eid, lib_ids)
+
+
+def test_run_campaign_imports_only_api():
+    """Orchestrator purity (Plan C global constraint): scripts/run_campaign.py imports
+    ONLY alpha.api + stdlib — no alpha.experiment / alpha.service / alpha.data anywhere."""
+    import re
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[2] / "scripts" / "run_campaign.py").read_text()
+    forbidden = re.findall(
+        r"^\s*(?:from|import)\s+alpha\.(experiment|service|data)\b", src, flags=re.MULTILINE)
+    assert forbidden == [], f"orchestrator imports forbidden platform internals: {forbidden}"
+
+    # The only alpha import allowed is alpha.api.
+    alpha_imports = re.findall(r"^\s*(?:from|import)\s+(alpha\.[A-Za-z_.]+)", src, flags=re.MULTILINE)
+    assert all(imp == "alpha.api" or imp.startswith("alpha.api") for imp in alpha_imports), \
+        f"orchestrator imports non-api alpha modules: {alpha_imports}"
