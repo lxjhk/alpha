@@ -1,0 +1,25 @@
+experiment:
+  name: vwap_reversion
+  universe_file: example.txt
+  start_date: "2024-01-01"
+  end_date: "2024-03-01"
+  benchmark: AAPL
+  oos_split_date: "2024-02-15"
+  seed: 42
+strategy:
+  class: FactorStrategy
+  params:
+    expr: "-(close / vwap - 1)"
+eval:
+  ic_mode: auto
+  horizons: [1, 5, 10, 20]
+universe_filter:
+  min_adv_usd: 10000000
+portfolio:
+  initial_capital: 1000000
+  position_sizing: signal_proportional
+  max_positions: 30
+  rebalance_freq: on_signal
+costs:
+  commission_bps: 0.0
+  slippage_bps: 0.0
