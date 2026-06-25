@@ -117,9 +117,21 @@ def data_fetch(universe_file, start, end, as_json):
 @click.option("--universe-file", type=click.Path(), default=None)
 @click.option("--start", required=True)
 @click.option("--end", required=True)
+@click.option(
+    "--horizons",
+    multiple=True,
+    type=int,
+    default=(1, 5, 10, 20, 60),
+    help="Forward-return horizons (bars). Repeatable.",
+)
 @click.option("--json", "as_json", is_flag=True)
-def data_precompute(universe_file, start, end, as_json):
-    """Precompute forward returns into data.duckdb (writer mode)."""
+def data_precompute(universe_file, start, end, horizons, as_json):
+    """Recompute FORWARD RETURNS for a universe/range from already-cached bars.
+
+    Distinct from ``data fetch`` (which gets bars): this reads bars that are
+    already in the cache and (re)computes forward returns at the requested
+    horizons.  Lets a user add new horizons without re-fetching bars.
+    """
     from datetime import date as _date
 
     symbols: list[str] = []
@@ -128,9 +140,34 @@ def data_precompute(universe_file, start, end, as_json):
 
         symbols = load_universe_file(Path(universe_file))
 
+    horizons_list = list(horizons)
     feed = _build_feed(read_only=False)
-    feed.ensure_present(symbols, _date.fromisoformat(start), _date.fromisoformat(end))
-    _emit({"precomputed": symbols, "start": start, "end": end}, as_json)
+    start_d, end_d = _date.fromisoformat(start), _date.fromisoformat(end)
+
+    precomputed: list[str] = []
+    missing: list[str] = []
+    for sym in symbols:
+        bars = feed.cache.get(sym, start_d, end_d)
+        if bars is None or bars.empty:
+            missing.append(sym)
+            continue
+        feed.fwd_store.precompute(sym, bars, feed.calendar, horizons=horizons_list)
+        precomputed.append(sym)
+
+    if missing and not as_json:
+        click.echo(
+            f"Bars not cached for {missing}; run `alpha data fetch` first."
+        )
+    _emit(
+        {
+            "precomputed": precomputed,
+            "missing": missing,
+            "horizons": horizons_list,
+            "start": start,
+            "end": end,
+        },
+        as_json,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -280,7 +317,11 @@ def search_cmd(config_path, workers, as_json):
     ids = q.submit(cfgs)
     q.wait()
 
+    # Rank ONLY this search's own batch — pre-existing experiments in the
+    # results dir must not pollute the ranking. n_trials stays len(cfgs).
     df = store.get_all()
+    if not df.empty and "id" in df.columns:
+        df = df[df["id"].isin(ids)]
     ranked = search_rank(df, by=space.get("rank_by", "ic_ir_oos"), n_trials=len(cfgs))
     top = ranked["id"].tolist() if not ranked.empty else []
     _emit({"ids": ids, "ranked": top}, as_json)
@@ -386,10 +427,16 @@ def results() -> None:
 def results_list(sort_by, limit, as_json):
     """List experiments, sorted by a metric."""
     rows = api.results()
-    if rows and sort_by in rows[0]:
+    # Guard on ANY row having the metric (not just the first) so a non-empty
+    # result set whose first row lacks it (e.g. a pending experiment) still
+    # sorts the rest. Rows missing the metric sort LAST.
+    if rows and any(sort_by in r for r in rows):
         rows = sorted(
             rows,
-            key=lambda r: (r.get(sort_by) is None, r.get(sort_by)),
+            # is-not-None first puts present values ahead of None under
+            # reverse=True (False < True → present rank lower → reversed front);
+            # value 0.0 keeps a stable secondary key for the None bucket.
+            key=lambda r: (r.get(sort_by) is not None, r.get(sort_by) or 0.0),
             reverse=True,
         )
     rows = rows[:limit]
