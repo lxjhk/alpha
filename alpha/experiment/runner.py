@@ -234,7 +234,7 @@ class ExperimentRunner:
                 )
 
             # ── 12. Write artifacts ───────────────────────────────────────────
-            (d / "metrics.json").write_text(json.dumps(metrics, indent=2))
+            (d / "metrics.json").write_text(json.dumps(metrics, indent=2, sort_keys=True))
 
             # equity.parquet
             pd.DataFrame({"ts": equity.index, "nav": equity.values}).to_parquet(
