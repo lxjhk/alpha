@@ -9,6 +9,7 @@ Contract §4.8 of docs/superpowers/specs/2026-06-24-alpha-interfaces.md.
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ from pathlib import Path
 from alpha.experiment.config import ExperimentConfig
 from alpha.experiment.store import ResultStore
 from alpha.service.jobqueue import JobQueue
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +104,7 @@ def submit(config: dict | Path) -> dict:
 
 def status(experiment_id: str) -> dict:
     """Return the meta.json dict for *experiment_id* (has key ``"id"``)."""
-    return _store().get_meta(experiment_id)
+    return _clean_row(_store().get_meta(experiment_id))
 
 
 def results(filter: dict | None = None) -> list[dict]:
@@ -174,7 +177,13 @@ def evaluate(experiment_id: str) -> dict:
                         )
                         if len(row) > 0:
                             max_corr = float(row.abs().max())
-    except Exception:
+    except Exception as exc:
+        # Best-effort per contract, but make the degradation observable: a silent
+        # 0.0 here would let a genuinely-redundant alpha slip through the
+        # evaluator's dedup gate (max_corr_to_library < 0.5) as a false negative.
+        logger.warning(
+            "max_corr_to_library fallback to 0.0 for %s: %s", experiment_id, exc
+        )
         max_corr = 0.0
 
     # --- ic_decay from runner-stamped ic_decay_h<H> scalar metrics -----------

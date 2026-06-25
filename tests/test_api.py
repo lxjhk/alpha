@@ -59,6 +59,31 @@ def test_results_returns_list_of_dicts(_results_env):
     assert all(isinstance(r, dict) for r in rows)
 
 
+def test_results_filter_narrows_rows(_results_env):
+    # e1 completed + high IC; e2 completed + low IC; e3 pending
+    _write_completed(_results_env, "e1", ic_ir_oos=2.0)
+    _write_completed(_results_env, "e2", ic_ir_oos=0.5)
+    d3 = _results_env / "e3"
+    d3.mkdir(parents=True, exist_ok=True)
+    (d3 / "meta.json").write_text(json.dumps({
+        "id": "e3", "name": "e3", "status": "pending", "created_at": "2024-01-01T00:00:00",
+        "started_at": None, "completed_at": None, "sweep_id": None, "search_id": None,
+        "seed": 1, "code_version": "x", "data_hash": "y", "n_trials": 1, "error": None,
+    }))
+
+    # equality filter on status
+    completed = api.results({"status": "completed"})
+    assert {r["id"] for r in completed} == {"e1", "e2"}
+
+    # min_ prefix filter narrows by metric threshold
+    high_ic = api.results({"min_ic_ir_oos": 1.5})
+    assert {r["id"] for r in high_ic} == {"e1"}
+
+    # max_ prefix filter narrows the other direction
+    low_ic = api.results({"max_ic_ir_oos": 1.0})
+    assert {r["id"] for r in low_ic} == {"e2"}
+
+
 def test_evaluate_returns_all_required_keys(_results_env):
     _write_completed(
         _results_env, "e1",
