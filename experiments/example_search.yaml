@@ -1,0 +1,43 @@
+base:
+  experiment:
+    name: example_search_reversal
+    universe_file: example.txt
+    start_date: 2024-01-02
+    end_date: 2024-06-28
+    benchmark: SPY
+    oos_split_date: 2024-05-01
+    seed: 42
+
+  strategy:
+    class: FactorStrategy
+    params:
+      expr: "ts_zscore(-returns(close, 5), 60)"
+
+  eval:
+    ic_mode: auto
+    horizons: [1, 5, 10, 20]
+
+  universe_filter:
+    min_adv_usd: 10000000
+
+  portfolio:
+    initial_capital: 1000000
+    position_sizing: signal_proportional
+    max_positions: 50
+    rebalance_freq: on_signal
+
+  costs:
+    commission_bps: 0.0
+    slippage_bps: 0.0
+
+method: random
+n_samples: 8
+seed: 42
+params:
+  strategy.params.expr:
+    - "ts_zscore(-returns(close, 5), 60)"
+    - "ts_zscore(-returns(close, 10), 60)"
+    - "rank(-returns(close, 5))"
+    - "ts_zscore(-returns(close, 20), 120)"
+  portfolio.max_positions: [30, 50]
+  portfolio.rebalance_freq: [on_signal, daily]
