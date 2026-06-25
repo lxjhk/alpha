@@ -68,9 +68,10 @@ class ExperimentRunner:
     ) -> str:
         """Execute the full experiment lifecycle.
 
-        Returns the experiment id (the subdirectory name under results_dir).
-        On ANY exception: stamps meta status="failed" + error, then returns
-        the id (does NOT re-raise — callers can check meta["status"]).
+        Returns the experiment id (the subdirectory name under results_dir) on
+        success. On ANY exception: stamps meta status="failed" + error, then
+        RE-RAISES (contract §4.3) so the queue/sweep can detect crashed
+        experiments. The meta.json on disk records the failure either way.
         """
         # ── 1. Ensure experiment dir + pending meta.json exist ───────────────
         if experiment_id is None:
@@ -114,9 +115,19 @@ class ExperimentRunner:
             else:
                 strat = REGISTRY[cls_name](params=config.strategy.params)
 
+            # Walk-forward if eval.walk_forward is set OR the strategy is an
+            # MLStrategy (which must NEVER be evaluated in-sample).
             use_wf = (config.eval.walk_forward is not None) or isinstance(strat, MLStrategy)
-            if use_wf and isinstance(strat, MLStrategy):
+            if use_wf:
                 wf = config.eval.walk_forward
+                if wf is None:
+                    # MLStrategy with no walk_forward config — cannot evaluate.
+                    raise ValueError(
+                        f"Strategy {cls_name!r} is an MLStrategy and must be "
+                        "evaluated via walk-forward, but no `eval.walk_forward` "
+                        "config (train_bars/test_bars/step) was provided. Add an "
+                        "`eval.walk_forward` block to the experiment config."
+                    )
                 signals = walk_forward(
                     lambda: REGISTRY[cls_name](params=config.strategy.params),
                     bars,
@@ -136,15 +147,16 @@ class ExperimentRunner:
             fwd = self.feed.fwd_store.get_panel(present, start, end, horizon)
             fwd = fwd.reindex(index=signals.index, columns=signals.columns)
 
-            # ── 7. IC series (full period) ────────────────────────────────────
-            ic_series, mode_used = compute_ic(signals, fwd, mode=config.eval.ic_mode)
+            # mode_used is determined once on the full panel so artifact schema and
+            # all per-split keys agree on the IC convention (CS vs TS).
+            _, mode_used = compute_ic(signals, fwd, mode=config.eval.ic_mode)
 
-            # ── 8. Quantile returns (full period) ─────────────────────────────
+            # ── 7. Quantile returns (full period) ─────────────────────────────
             quant = compute_quantile_returns(signals, fwd)
 
             metrics: dict = {"ic_mode_used": mode_used, "n_trials": float(n_trials)}
 
-            # ── 9. Backtest ───────────────────────────────────────────────────
+            # ── 8. Backtest ───────────────────────────────────────────────────
             engine = BacktestEngine(
                 position_sizing=config.portfolio.position_sizing,
                 max_positions=config.portfolio.max_positions,
@@ -156,7 +168,7 @@ class ExperimentRunner:
             bt = engine.run(signals, bars)
             equity = bt.equity_curve
 
-            # ── 10. Per-split metrics (IC + portfolio) ────────────────────────
+            # ── 9. Per-split metrics (IC + portfolio) ─────────────────────────
             splits = (
                 [("is", split.is_mask), ("oos", split.oos_mask)]
                 if is_split
@@ -165,19 +177,30 @@ class ExperimentRunner:
             ref_sharpe = 0.0
             ref_nobs = 0
             for split_name, mask in splits:
+                # Time-mask over the bar timestamps, used to slice signals/fwd
+                # INPUTS for this split. We recompute IC per split from sliced
+                # inputs (correct for BOTH cross_sectional and time_series modes)
+                # rather than masking a precomputed full-period IC series.
+                ts_mask = mask.reindex(signals.index).fillna(False)
+                sig_slice = signals[ts_mask.values]
+                fwd_slice = fwd.reindex(index=sig_slice.index)
+
+                # Portfolio metrics (no suffix yet). Pass per-split trades whose
+                # exit falls in this split window (empty until the engine logs).
                 eq_mask = mask.reindex(equity.index).fillna(False)
                 eq_seg = equity[eq_mask]
-
-                # Portfolio metrics (no suffix yet)
-                pm = compute_metrics(eq_seg, trades=None)
+                seg_trades = [
+                    t for t in bt.trades
+                    if bool(eq_mask.get(t.exit_ts, False))
+                ]
+                pm = compute_metrics(eq_seg, trades=seg_trades)
                 pm["turnover"] = float(bt.turnover.reindex(eq_seg.index).fillna(0.0).sum())
                 for k, v in pm.items():
                     metrics[f"{k}_{split_name}"] = float(v)
 
-                # IC stats for this split
-                ic_mask = mask.reindex(ic_series.index).fillna(False)
-                ic_seg = ic_series[ic_mask]
-                stats = compute_ic_stats(ic_seg) if len(ic_seg) else compute_ic_stats(ic_series.iloc[:0])
+                # IC stats from the sliced inputs (mode-correct for CS and TS).
+                ic_split, _ = compute_ic(sig_slice, fwd_slice, mode=config.eval.ic_mode)
+                stats = compute_ic_stats(ic_split)
                 metrics[f"ic_mean_{split_name}"] = float(stats.mean_ic) if not _isnan(stats.mean_ic) else 0.0
                 metrics[f"ic_std_{split_name}"] = float(stats.std_ic) if not _isnan(stats.std_ic) else 0.0
                 metrics[f"ic_ir_{split_name}"] = float(stats.ir) if not _isnan(stats.ir) else 0.0
@@ -185,7 +208,7 @@ class ExperimentRunner:
                 metrics[f"ic_pct_pos_{split_name}"] = float(stats.pct_positive) if not _isnan(stats.pct_positive) else 0.0
                 metrics[f"ic_nobs_{split_name}"] = float(stats.n_obs)
 
-                # Quantile spread for this split
+                # Quantile spread for this split (spread is per-bar, time-indexed)
                 q_mask = mask.reindex(quant.spread.index).fillna(False)
                 q_seg = quant.spread[q_mask]
                 metrics[f"qspread_{split_name}"] = float(q_seg.mean()) if len(q_seg) else 0.0
@@ -195,12 +218,12 @@ class ExperimentRunner:
                     ref_sharpe = float(metrics[f"sharpe_{split_name}"])
                     ref_nobs = len(eq_seg)
 
-            # ── 11. Deflated Sharpe ───────────────────────────────────────────
+            # ── 10. Deflated Sharpe ───────────────────────────────────────────
             metrics["deflated_sharpe"] = float(
                 deflated_sharpe(ref_sharpe, n_trials=n_trials, n_obs=max(ref_nobs, 2))
             )
 
-            # ── 12. IC decay scalars (one per configured horizon) ─────────────
+            # ── 11. IC decay scalars (one per configured horizon) ─────────────
             for h in config.eval.horizons:
                 fwd_h = self.feed.fwd_store.get_panel(present, start, end, h)
                 fwd_h = fwd_h.reindex(index=signals.index, columns=signals.columns)
@@ -210,7 +233,7 @@ class ExperimentRunner:
                     float(ic_h_stats.mean_ic) if not _isnan(ic_h_stats.mean_ic) else 0.0
                 )
 
-            # ── 13. Write artifacts ───────────────────────────────────────────
+            # ── 12. Write artifacts ───────────────────────────────────────────
             (d / "metrics.json").write_text(json.dumps(metrics, indent=2))
 
             # equity.parquet
@@ -245,23 +268,33 @@ class ExperimentRunner:
             )
             trades_df.to_parquet(d / "trades.parquet", index=False)
 
-            # ic_series.parquet
-            pd.DataFrame({"ts": ic_series.index, "ic": ic_series.values}).to_parquet(
-                d / "ic_series.parquet", index=False
-            )
+            # ic_series.parquet — the dashboard's IC-time-series chart is a
+            # CROSS-SECTIONAL concept (one IC per bar). For cross_sectional mode
+            # store the FULL-period per-bar series as {ts, ic}; for time_series
+            # mode (per-symbol IC, no time axis) write an EMPTY {ts, ic} frame so
+            # the chart degrades gracefully rather than plotting symbol labels.
+            if mode_used == "cross_sectional":
+                ic_full, _ = compute_ic(signals, fwd, mode="cross_sectional")
+                ic_df = pd.DataFrame({"ts": ic_full.index, "ic": ic_full.values})
+            else:
+                ic_df = pd.DataFrame(columns=["ts", "ic"])
+            ic_df.to_parquet(d / "ic_series.parquet", index=False)
 
-            # ── 14. Mark completed ────────────────────────────────────────────
+            # ── 13. Mark completed ────────────────────────────────────────────
             meta["status"] = "completed"
             meta["completed_at"] = _now()
             meta["error"] = None
             (d / "meta.json").write_text(json.dumps(meta, indent=2))
 
         except Exception as exc:
-            # Crash-safe: always stamp failed + error message
+            # Crash-safe: always stamp failed + error message, then RE-RAISE
+            # (contract §4.3) so the queue/sweep can see which experiments
+            # crashed. Never leave status="running" on failure.
             meta["status"] = "failed"
             meta["completed_at"] = _now()
             meta["error"] = f"{type(exc).__name__}: {exc}"
             (d / "meta.json").write_text(json.dumps(meta, indent=2))
+            raise
 
         return eid
 

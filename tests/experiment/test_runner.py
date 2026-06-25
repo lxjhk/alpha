@@ -71,6 +71,22 @@ def _cfg(oos: bool) -> ExperimentConfig:
     return ExperimentConfig.model_validate(body)
 
 
+def _cfg_ts(symbols) -> ExperimentConfig:
+    """Small universe (< min_xs) → ic_mode resolves to time_series under auto."""
+    body = {
+        "experiment": {
+            "name": "runner_ts_test",
+            "universe": list(symbols),
+            "start_date": date(2024, 1, 2),
+            "end_date": date(2024, 1, 3),
+            "seed": 7,
+        },
+        "strategy": {"class": "FactorStrategy", "params": {"expr": "-returns(close,5)"}},
+        "eval": {"ic_mode": "auto", "horizons": [1, 5, 10]},
+    }
+    return ExperimentConfig.model_validate(body)
+
+
 def test_run_writes_full_artifact_set_and_completed(tmp_results_dir: Path):
     cfg = _cfg(oos=False)
     symbols = cfg.resolved_universe()
@@ -124,14 +140,40 @@ def test_metrics_have_is_and_oos_when_split_set(tmp_results_dir: Path):
     assert "ic_mean_full" not in metrics
 
 
-def test_failure_writes_failed_status_and_error(tmp_results_dir: Path):
+def test_failure_writes_failed_status_and_error_and_reraises(tmp_results_dir: Path):
     cfg = _cfg(oos=False)
-    # empty feed -> no bars -> runner should fail gracefully and stamp error
+    # empty feed -> no bars -> runner stamps error AND re-raises (contract §4.3).
+    # Pass an explicit id so we can locate meta.json after the exception propagates.
     runner = ExperimentRunner(_FakeFeed({}, {}), tmp_results_dir)
-    eid = runner.run(cfg)
+    eid = "failrun"
+    with pytest.raises(Exception):
+        runner.run(cfg, experiment_id=eid)
     meta = json.loads((tmp_results_dir / eid / "meta.json").read_text())
     assert meta["status"] == "failed"
     assert meta["error"]
+
+
+def test_ts_mode_ic_stats_are_nonzero(tmp_results_dir: Path):
+    """Small universe (< min_xs) → time_series IC. Stats must be NON-zero, not
+    silently 0.0 (the masking-a-full-series bug). Using a 5-symbol universe with
+    a momentum-reversal expr that is genuinely correlated with fwd returns."""
+    symbols = [f"T{i}" for i in range(5)]  # < min_xs=20 → auto picks time_series
+    bars, fwd = _make_universe(symbols, n=200, seed=11)
+    cfg = _cfg_ts(symbols)
+    runner = ExperimentRunner(_FakeFeed(bars, fwd), tmp_results_dir)
+    eid = runner.run(cfg)
+    meta = json.loads((tmp_results_dir / eid / "meta.json").read_text())
+    assert meta["status"] == "completed", meta.get("error")
+    metrics = json.loads((tmp_results_dir / eid / "metrics.json").read_text())
+    assert metrics["ic_mode_used"] == "time_series"
+    # n_obs for time_series IC == number of symbols with a valid IC (>0, not 0.0)
+    assert metrics["ic_nobs_full"] > 0
+    # The headline mean IC must be a real (non-degenerate) number, not 0.0
+    assert metrics["ic_mean_full"] != 0.0
+    # ic_series.parquet for time_series mode is an empty {ts, ic} frame (CS concept)
+    ic_df = pd.read_parquet(tmp_results_dir / eid / "ic_series.parquet")
+    assert list(ic_df.columns) == ["ts", "ic"]
+    assert len(ic_df) == 0
 
 
 def test_meta_has_seed_code_version_data_hash(tmp_results_dir: Path):
